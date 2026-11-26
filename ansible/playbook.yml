@@ -24,17 +24,17 @@
           - openssh-client
         state: present
 
-    # --- Rotacao externa -> interna (clientes na rede externa) ---
+    # --- Roteamento externo -> interno ---
     - name: Add route to internal subnet via router
       ansible.builtin.command: ip route replace {{ int_net_cidr }} via {{ router_wan_ip }}
       changed_when: true
-      when: "'cliente_classico_1' in inventory_hostname or 'malicioso' in inventory_hostname"
+      when: inventory_hostname in ['cliente_externo', 'cliente-externo']
 
-    # --- Rotacao interna -> externa (hosts na rede interna) ---
+    # --- Roteamento interno -> externo ---
     - name: Add route to external subnet via router
       ansible.builtin.command: ip route replace {{ ext_net_cidr }} via {{ router_lan_ip }}
       changed_when: true
-      when: "'cliente_classico_2' in inventory_hostname or 'servidor' in inventory_hostname"
+      when: "'servidor' in inventory_hostname or 'monitor' in inventory_hostname"
 
     # --- Roteador ---
     - name: Install Python and pip on router
@@ -71,15 +71,40 @@
       changed_when: true
       when: "'roteador' in inventory_hostname"
 
-    # --- Cliente malicioso ---
-    - name: Install attack and scan packages
+    - name: Enable router mirror interface
+      ansible.builtin.command: ip link set {{ router_mirror_interface }} promisc on
+      changed_when: true
+      when: "'roteador' in inventory_hostname"
+
+    - name: Mirror WAN traffic to monitoring interface
+      ansible.builtin.shell: |
+        tc qdisc del dev {{ router_wan_interface }} clsact 2>/dev/null || true
+        tc qdisc del dev {{ router_wan_interface }} ingress 2>/dev/null || true
+        tc qdisc add dev {{ router_wan_interface }} clsact
+        tc filter replace dev {{ router_wan_interface }} ingress pref 10 protocol all flower action mirred egress mirror dev {{ router_mirror_interface }}
+      args:
+        executable: /bin/bash
+      changed_when: true
+      when: "'roteador' in inventory_hostname"
+
+    - name: Mirror LAN traffic to monitoring interface
+      ansible.builtin.shell: |
+        tc qdisc del dev {{ router_lan_interface }} clsact 2>/dev/null || true
+        tc qdisc del dev {{ router_lan_interface }} ingress 2>/dev/null || true
+        tc qdisc add dev {{ router_lan_interface }} clsact
+        tc filter replace dev {{ router_lan_interface }} ingress pref 10 protocol all flower action mirred egress mirror dev {{ router_mirror_interface }}
+      args:
+        executable: /bin/bash
+      changed_when: true
+      when: "'roteador' in inventory_hostname"
+
+    # --- Cliente externo: gera apenas brute force SSH ---
+    - name: Install SSH brute force tools
       ansible.builtin.apt:
         name:
-          - nmap
           - hydra
-          - hping3
         state: present
-      when: "'malicioso' in inventory_hostname"
+      when: inventory_hostname in ['cliente_externo', 'cliente-externo']
 
     # --- Servidor ---
     - name: Install HTTP and SSH services
@@ -96,6 +121,125 @@
         state: started
         enabled: true
       when: "'servidor' in inventory_hostname"
+
+    - name: Allow SSH brute force connection bursts
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/99-tcc.conf
+        content: |
+          MaxStartups 100:30:200
+        owner: root
+        group: root
+        mode: "0644"
+      when: "'servidor' in inventory_hostname"
+
+    - name: Reload SSH after MaxStartups configuration
+      ansible.builtin.service:
+        name: ssh
+        state: reloaded
+      when: "'servidor' in inventory_hostname"
+
+    # --- Monitor: captura espelhada e Zabbix Server ---
+    - name: Download Zabbix official repository package
+      ansible.builtin.get_url:
+        url: https://repo.zabbix.com/zabbix/6.0/ubuntu/pool/main/z/zabbix-release/zabbix-release_latest_6.0+ubuntu22.04_all.deb
+        dest: /tmp/zabbix-release.deb
+        mode: "0644"
+      when: "'monitor' in inventory_hostname"
+
+    - name: Install Zabbix release deb package
+      ansible.builtin.apt:
+        deb: /tmp/zabbix-release.deb
+      when: "'monitor' in inventory_hostname"
+
+    - name: Update apt cache for Zabbix repository
+      ansible.builtin.apt:
+        update_cache: true
+      when: "'monitor' in inventory_hostname"
+
+    - name: Install Zabbix Server and monitoring packages
+      ansible.builtin.apt:
+        name:
+          - mariadb-server
+          - zabbix-server-mysql
+          - zabbix-frontend-php
+          - zabbix-apache-conf
+          - zabbix-sql-scripts
+          - zabbix-agent
+          - zabbix-sender
+          - tcpdump
+          - python3
+          - python3-pip
+        state: present
+      when: "'monitor' in inventory_hostname"
+
+    - name: Install Python ML and IDS libraries on monitor
+      ansible.builtin.pip:
+        name:
+          - scapy
+          - pandas
+          - scikit-learn
+          - joblib
+        executable: pip3
+      when: "'monitor' in inventory_hostname"
+
+    - name: Ensure MariaDB is running
+      ansible.builtin.service:
+        name: mariadb
+        state: started
+        enabled: true
+      when: "'monitor' in inventory_hostname"
+
+    - name: Create Zabbix database and user
+      ansible.builtin.shell: |
+        mysql -uroot <<'SQL'
+        CREATE DATABASE IF NOT EXISTS zabbix CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+        CREATE USER IF NOT EXISTS 'zabbix'@'localhost' IDENTIFIED BY 'zabbix_lab';
+        GRANT ALL PRIVILEGES ON zabbix.* TO 'zabbix'@'localhost';
+        SET GLOBAL log_bin_trust_function_creators = 1;
+        FLUSH PRIVILEGES;
+        SQL
+      changed_when: true
+      when: "'monitor' in inventory_hostname"
+
+    - name: Import Zabbix database schema
+      ansible.builtin.shell: |
+        zcat /usr/share/zabbix-sql-scripts/mysql/server.sql.gz | mysql --default-character-set=utf8mb4 -uzabbix -pzabbix_lab zabbix
+        mysql -uroot -e "SET GLOBAL log_bin_trust_function_creators = 0;"
+      args:
+        creates: /var/lib/mysql/zabbix/.tcc_schema_imported
+      when: "'monitor' in inventory_hostname"
+
+    - name: Mark Zabbix database schema as imported
+      ansible.builtin.file:
+        path: /var/lib/mysql/zabbix/.tcc_schema_imported
+        state: touch
+        owner: mysql
+        group: mysql
+        mode: "0600"
+      when: "'monitor' in inventory_hostname"
+
+    - name: Configure Zabbix database password
+      ansible.builtin.lineinfile:
+        path: /etc/zabbix/zabbix_server.conf
+        regexp: '^#?DBPassword='
+        line: DBPassword=zabbix_lab
+      when: "'monitor' in inventory_hostname"
+
+    - name: Ensure Zabbix services are running
+      ansible.builtin.service:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop:
+        - zabbix-server
+        - zabbix-agent
+        - apache2
+      when: "'monitor' in inventory_hostname"
+
+    - name: Enable promiscuous mode on monitoring interface
+      ansible.builtin.command: ip link set {{ monitor_interface }} promisc on
+      changed_when: true
+      when: "'monitor' in inventory_hostname"
 
     - name: Ensure ssh is running
       ansible.builtin.service:

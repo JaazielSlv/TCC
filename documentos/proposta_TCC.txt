@@ -1,0 +1,299 @@
+================================================================================
+ESPECIFICAÇÃO TÉCNICA E OPERACIONAL DO PROJETO - TCC (GUIA DO DESENVOLVEDOR)
+================================================================================
+Projeto: Sistema de Detecção de Intrusão Baseado em Machine Learning (IDS)
+Autor: Jaaziel Batista da Silva
+Orientador: Prof. Thiago Gouveia
+IFPB - CST em Redes de Computadores
+
+Este documento reúne todos os parâmetros técnicos, endereçamentos, tabelas de rotas,
+regras de espelhamento, modelos de Machine Learning testados, especificações de
+captura e arquitetura de integração com o Zabbix para execução prática do projeto.
+
+================================================================================
+1. TOPOLOGIA, ENDEREÇAMENTO E ROTEAMENTO
+================================================================================
+
+1.1. SUB-REDES DO LABORATÓRIO:
+--------------------------------------------------------------------------------
+- Rede Externa (WAN)        : 192.168.56.0/24 (Adaptador VirtualBox Host-Only 1)
+- Rede Interna (LAN)        : 192.168.57.0/24 (Adaptador VirtualBox Host-Only 2)
+- Rede de Monitoramento     : 192.168.58.0/24 (Adaptador VirtualBox Host-Only 3 - Mirror)
+
+1.2. MATRIZ DE MÁQUINAS E INTERFACES:
+--------------------------------------------------------------------------------
++------------------+-------+----------------+----------------+-------------------------------------+
+| Máquina (VM)     | Interf| IP / Máscara   | Gateway        | Função Técnica                      |
++------------------+-------+----------------+----------------+-------------------------------------+
+| cliente_externo  | eth1  | 192.168.56.11  | 192.168.56.254 | Origem de tráfego legítimo e Hydra  |
+|                  |       | /24            |                | (Brute Force SSH)                   |
++------------------+-------+----------------+----------------+-------------------------------------+
+| roteador         | eth1  | 192.168.56.254 | -              | Gateway WAN                         |
+|                  | eth2  | 192.168.57.254 | -              | Gateway LAN                         |
+|                  | eth3  | 192.168.58.254 | -              | Interface de Espelhamento (Promisc) |
++------------------+-------+----------------+----------------+-------------------------------------+
+| servidor         | eth1  | 192.168.57.20  | 192.168.57.254 | Alvo: Nginx (80/TCP), OpenSSH (22)  |
+|                  |       | /24            |                |                                     |
++------------------+-------+----------------+----------------+-------------------------------------+
+| monitor          | eth1  | 192.168.57.12  | 192.168.57.254 | Gerenciamento LAN e Zabbix Server   |
+|                  | eth2  | 192.168.58.12  | -              | Interface de Escuta IDS (Promisc)   |
++------------------+-------+----------------+----------------+-------------------------------------+
+
+1.3. TABELAS DE ROTEAMENTO (Configuradas via Ansible):
+--------------------------------------------------------------------------------
+- No cliente_externo:
+  Comando: ip route replace 192.168.57.0/24 via 192.168.56.254
+  Efeito : Direciona todo tráfego para a sub-rede do servidor através do roteador.
+
+- No servidor e no monitor:
+  Comando: ip route replace 192.168.56.0/24 via 192.168.57.254
+  Efeito : Permite o caminho de volta dos pacotes para a rede WAN através do roteador.
+
+- No roteador (Kernel Forwarding):
+  Comando: sysctl -w net.ipv4.ip_forward=1
+  Arquivo: /etc/sysctl.d/99-tcc-router.conf
+
+1.4. ESPELHAMENTO DE PORTAS EM KERNEL (tc flower mirred):
+--------------------------------------------------------------------------------
+O roteador duplica todo tráfego de entrada das interfaces WAN (eth1) e LAN (eth2)
+e envia cópia em tempo real para a interface de monitoramento (eth3):
+
+  # Habilita modo promíscuo na interface mirror
+  ip link set eth3 promisc on
+
+  # Espelhamento do tráfego WAN -> eth3
+  tc qdisc replace dev eth1 clsact
+  tc filter replace dev eth1 ingress pref 10 protocol all flower action mirred egress mirror dev eth3
+
+  # Espelhamento do tráfego LAN -> eth3
+  tc qdisc replace dev eth2 clsact
+  tc filter replace dev eth2 ingress pref 10 protocol all flower action mirred egress mirror dev eth3
+
+- No monitor:
+  ip link set eth2 promisc on (Permite ler todo pacote espelhado sem descartar por MAC).
+
+================================================================================
+2. ESPECIFICAÇÃO DE HARDWARE E SERVIÇOS DAS MÁQUINAS VIRTUAIS
+================================================================================
+
+- SO Base: Ubuntu Server 22.04 LTS (box bento/ubuntu-22.04)
+- Orquestrador: Vagrant 2.x
+- Provisionador: ansible_local (execução nativa dentro de cada VM)
+
+Dimensionamento de Recursos no Vagrantfile:
+* cliente_externo : 1 vCPU, 1024 MB RAM
+* roteador        : 1 vCPU, 2048 MB RAM
+* servidor        : 1 vCPU, 1024 MB RAM
+* monitor         : 1 vCPU, 1024 MB RAM
+Total de RAM alocada no Host: 5.120 MB (~5.1 GB)
+
+Serviços e Aplicações Instaladas:
+* cliente_externo : curl, wget, hydra 9.2, openssh-client, iputils-ping
+* roteador        : iproute2, tcpdump, python3, pip, scapy
+* servidor        : nginx 1.18+ (porta 80 ativa), openssh-server (porta 22 ativa)
+* monitor         : tcpdump, python3, pip, scapy, pandas, scikit-learn, joblib,
+                    mariadb-server, zabbix-server-mysql, zabbix-frontend-php,
+                    apache2, zabbix-agent, zabbix-sender
+
+================================================================================
+3. GERAÇÃO DE TRÁFEGO E ATAQUE (ESPECIFICAÇÃO TÉCNICA)
+================================================================================
+
+3.1. TRÁFEGO LEGÍTIMO (BENIGNO - RÓTULO 0):
+Script: script/01_coleta/traffic_generator_legitimo.sh
+Execução na VM: cliente_externo (192.168.56.11)
+Padrão de geração:
+- HTTP: 8 conexões curl concorrentes em loop para http://192.168.57.20/ (Nginx)
+- ICMP: ping com 3 pacotes para teste de alcance em 192.168.57.20
+- SSH: Conexão interativa via chave com timeout de 3s e comando remoto:
+  ssh -o StrictHostKeyChecking=no -o ConnectTimeout=3 -o BatchMode=yes vagrant@192.168.57.20 "uptime"
+- Jitter Humano: Pausa aleatória sleep $((1 + RANDOM % 3)) entre ciclos.
+
+3.2. TRÁFEGO MALICIOSO (BRUTE FORCE SSH - RÓTULO 1):
+Script: script/01_coleta/traffic_generator_malicioso.sh
+Execução na VM: cliente_externo (192.168.56.11)
+Ferramenta: Hydra
+Alvo: 192.168.57.20:22 (SSH)
+Padrão de geração:
+- Wordlist local em /tmp/ssh_passwords_tcc.txt (senhas clássicas: 123456, admin, root, toor...)
+- Ataque paralelo contra múltiplos usuários: root, admin, test, suporte, ubuntu, vagrant
+- Comando executado:
+  hydra -s 22 -l <user> -P /tmp/ssh_passwords_tcc.txt -t 4 -W 1 ssh://192.168.57.20
+- Frequência: Rajadas contínuas com intervalo fixo de 2 segundos (comportamento de bot).
+
+================================================================================
+4. PLANEJAMENTO DAS SIMULAÇÕES (1h, 2h e 5h)
+================================================================================
+Para avaliar o impacto da escala temporal e amostragem na acurácia do modelo:
+
+1. SIMULAÇÃO 1 HORA (3.600 segundos):
+   - 1h de tráfego legítimo + 1h de brute force
+   - Estimativa: ~5.000 a 8.000 pacotes | ~300 a 600 fluxos
+   - Objetivo: Validação rápida e verificação de convergência inicial.
+
+2. SIMULAÇÃO 2 HORAS (7.200 segundos):
+   - 2h de tráfego legítimo + 2h de brute force
+   - Estimativa: ~12.000 a 20.000 pacotes | ~800 a 1.500 fluxos
+   - Objetivo: Equilíbrio ideal entre tempo de coleta e estabilidade do classificador.
+
+3. SIMULAÇÃO 5 HORAS (18.000 segundos):
+   - 5h de tráfego legítimo + 5h de brute force
+   - Estimativa: ~35.000 a 60.000 pacotes | ~2.500 a 5.000 fluxos
+   - Objetivo: Provar resistência a falsos positivos e robustez em longa exposição.
+
+================================================================================
+5. ESPECIFICAÇÃO DO EXTRATOR DE FEATURES (STREAMING + TIMEOUT)
+================================================================================
+Script: script/02_processamento/extract_features.py
+Mecanismo: Scapy PcapReader (processa pacote por pacote sem carregar PCAP em RAM)
+
+Chave de Fluxo Bidirecional:
+Tuple: (min(src_ip:sport, dst_ip:dport), max(src_ip:sport, dst_ip:dport), proto)
+
+Critério de Encerramento do Fluxo (Flush para CSV):
+1. Idle Timeout: Inatividade > 30 segundos entre pacotes consecutivos do mesmo par.
+2. Flag RST: Conexão abortada (comum após erro de autenticação SSH).
+3. Flag FIN: Troca de FIN de encerramento normal em ambos os sentidos.
+
+Dicionário Completo das 14 Features + Label:
+--------------------------------------------------------------------------------
+1.  duration               : (last_pkt_time - first_pkt_time) em segundos.
+2.  total_packets          : Contagem total de pacotes do fluxo.
+3.  total_bytes            : Soma dos tamanhos (len(pkt)) de todos os pacotes.
+4.  packet_rate            : total_packets / duration (taxa de pacotes por segundo).
+5.  bytes_per_second       : total_bytes / duration (vazão média em Bps).
+6.  avg_packet_size        : total_bytes / total_packets (tamanho médio em bytes).
+7.  std_packet_size        : sqrt(sum((pkt_len - avg_size)^2) / total_packets).
+8.  avg_interarrival_time  : Média de (t_i - t_{i-1}) para todos os pacotes consecutivos.
+9.  std_interarrival_time  : Desvio padrão dos intervalos de tempo entre pacotes.
+10. syn_count              : Total de pacotes com flag TCP SYN (0x02).
+11. ack_count              : Total de pacotes com flag TCP ACK (0x10).
+12. rst_count              : Total de pacotes com flag TCP RST (0x04).
+13. fin_count              : Total de pacotes com flag TCP FIN (0x01).
+14. connection_success_rate: 1.0 - (rst_count / (syn_count + rst_count)) se syn>0
+                             e sem RST; 0.0 se abortada por RST.
+15. label                  : 0 (Benigno) ou 1 (Brute Force SSH).
+
+================================================================================
+6. MODELOS DE MACHINE LEARNING TESTADOS E COMPARADOS
+================================================================================
+Para o trabalho, serão testados e comparados 4 algoritmos clássicos de classificação
+supervisionada, justificando tecnicamente a escolha final da Árvore de Decisão:
+
+1. DECISION TREE (ÁRVORE DE DECISÃO - CART / GINI) - [MODELO PRINCIPAL]
+   - Hiperparâmetros: criterion='gini', max_depth=6, min_samples_split=5, min_samples_leaf=3
+   - Vantagens:
+     * Altíssima velocidade de inferência (< 2ms por fluxo).
+     * Ocupa menos de 500 KB de memória quando serializado (.joblib).
+     * Regras transparentes (if-else explicável para auditoria de segurança).
+     * Não requer normalização prévia dos dados (StandardScaler/MinMax).
+
+2. RANDOM FOREST (FLORESTA ALEATÓRIA) - [MODELO ENSEMBLE COMPARATIVO]
+   - Hiperparâmetros: n_estimators=50, max_depth=6
+   - Vantagens: Reduz variância e minimiza risco de overfitting.
+   - Desvantagem: Maior consumo de CPU e tempo de inferência maior (5x a 10x mais lento).
+
+3. GAUSSIAN NAIVE BAYES (GAUSSIANNB) - [MODELO PROBABILÍSTICO DE BASE]
+   - Vantagens: Treinamento quase instantâneo, cálculo puramente estatístico.
+   - Desvantagem: Assume independência condicional entre as features (o que não é
+     verdade no TCP, onde flags, bytes e pacotes são fortemente correlacionados).
+
+4. K-NEAREST NEIGHBORS (KNN) ou REGRESSÃO LOGÍSTICA - [BENCHMARK DE DISTÂNCIA/LINEAR]
+   - Vantagens: Modelo de referência linear / geométrico.
+   - Desvantagem: KNN armazena todo o dataset de treino na memória para inferência,
+     tornando a predição lenta para operação em tempo real na borda da rede.
+
+MÉTRICAS COLETADAS EM TODOS OS MODELOS:
+* Acurácia Global (Accuracy)
+* Precisão (Precision) por classe
+* Revocação (Recall) por classe
+* F1-Score (média harmônica entre precisão e recall)
+* Matriz de Confusão (Verdadeiros Positivos, Falsos Positivos, etc.)
+* Tempo Médio de Inferência por Fluxo (em milissegundos)
+* Tamanho do Modelo em Disco/Memória
+
+================================================================================
+7. ARQUITETURA DO SENSOR IDS E INTEGRAÇÃO COM O ZABBIX
+================================================================================
+Script: script/04_monitoramento/ids_detector.py
+Execução: VM monitor (escutando na interface eth2)
+
+Fluxo Operacional:
+1. O script carrega o modelo serializado: script/03_treinamento/ids_decision_tree.joblib
+2. Inicia captura contínua de pacotes via scapy.all.sniff(iface="eth2", store=False)
+3. Filtra pacotes TCP direcionados à porta 22 (SSH).
+4. Agrupa os pacotes em micro-fluxos com janela de decisão (ao receber RST/FIN ou ao
+   atingir 15 pacotes acumulados).
+5. Calcula o vetor com as 14 características numéricas.
+6. Executa: pred = model.predict(vetor_features).
+7. Se pred == 1 (Brute Force detectado):
+   * Registra log: /var/log/tcc_ids_alerts.log
+   * Aplica Throttling: máximo de 1 notificação a cada 5s por IP atacante.
+   * Dispara alerta ao Zabbix Server via zabbix_sender:
+     zabbix_sender -z 127.0.0.1 -s "monitor" -k "ids.ssh_bruteforce" \
+       -o "ALERTA IDS: Tentativa de Brute Force SSH detectada de 192.168.56.11 -> 192.168.57.20:22"
+
+Configuração do Item e Trigger no Zabbix:
+- Host no Zabbix : monitor
+- Item no Zabbix :
+  * Nome         : Alertas do Sensor IDS
+  * Tipo         : Zabbix trapper
+  * Chave        : ids.ssh_bruteforce
+  * Tipo de info : Texto (Text)
+- Trigger no Zabbix:
+  * Nome         : Ataque Brute Force SSH em Andamento
+  * Expressão    : find(/monitor/ids.ssh_bruteforce,"like","ALERTA")=1
+  * Severidade   : Alta (High) ou Desastre (Disaster)
+
+================================================================================
+8. MAPEAMENTO COMPLETO DE ARQUIVOS E SCRIPTS
+================================================================================
+
+script/
+├── 01_coleta/
+│   ├── capture_traffic.sh            # tcpdump na interface eth2 com timeout paramétrico
+│   ├── traffic_generator_legitimo.sh # Gera HTTP, ICMP e conexões SSH batch
+│   └── traffic_generator_malicioso.sh# Hydra paralelo contra 192.168.57.20:22
+│
+├── 02_processamento/
+│   ├── extract_features.py           # Streaming PcapReader -> 14 features -> CSV
+│   └── merge_labeled_datasets.py     # Unifica CSVs de legítimo e ataque com rotulagem 0/1
+│
+├── 03_treinamento/
+│   ├── train_model.py                # Treina Decision Tree, métricas e exporta .joblib
+│   └── evaluate_models.py            # Avalia e compara os datasets de 1h, 2h e 5h
+│
+├── 04_monitoramento/
+│   └── ids_detector.py               # Sniffer real-time + predição ML + zabbix_sender
+│
+├── pipeline_completo.sh              # Menu de controle geral do laboratório
+└── README.md                         # Manual de operação passo a passo
+
+datasets/
+├── trafego_legitimo_1h_*.pcap
+├── trafego_bruteforce_1h_*.pcap
+├── legitimo_1h_features.csv
+├── bruteforce_1h_features.csv
+└── dataset_final_tcc.csv
+
+================================================================================
+9. CHECKLIST TÉCNICO DE EXECUÇÃO (O QUE ESTÁ FEITO vs O QUE FALTA)
+================================================================================
+[X] 1. Infraestrutura Vagrant (4 VMs) com RAM do roteador otimizada para 2048 MB.
+[X] 2. Playbook Ansible com rotas, IP forwarding, serviços Nginx, SSH e Zabbix Server.
+[X] 3. Regras tc flower mirred configuradas no roteador para duplicação WAN/LAN -> eth3.
+[X] 4. Script de captura paramétrico (1h, 2h, 5h).
+[X] 5. Gerador legítimo (HTTP + ICMP + SSH batch) e malicioso (Hydra com wordlist).
+[X] 6. Extrator de features por streaming (14 features numéricas + timeout de 30s).
+[X] 7. Script de merge e balanceamento de datasets.
+[X] 8. Script de treinamento da Decision Tree com métricas acadêmicas completas.
+[X] 9. Script comparativo temporal (1h vs 2h vs 5h).
+[X] 10. Sensor IDS em tempo real com disparo de notificação via zabbix_sender.
+
+PENDÊNCIAS PARA CONCLUIR O TCC:
+[ ] A. Rodar as coletas de 1h, 2h e 5h no ambiente virtualizado.
+[ ] B. Extrair os CSVs e treinar a Decision Tree para obter os números reais das métricas.
+[ ] C. Executar o script evaluate_models.py e exportar a tabela comparativa.
+[ ] D. Validar a chegada dos alertas na interface web do Zabbix (http://192.168.57.12/zabbix).
+[ ] E. Redigir os capítulos de Resultados e Conclusão da Monografia com base nas métricas obtidas.
+================================================================================

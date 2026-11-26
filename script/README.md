@@ -1,571 +1,342 @@
-# Geração de Dataset com Tráfego Real Capturado
+# Guia de Execução: Pipeline de Dados e Machine Learning do TCC
 
-Este diretório contém os scripts para capturar tráfego real da rede e extrair features para treinamento do IDS.
-
-## Arquivos
-
-- `capture_traffic.sh`: captura pacotes no roteador com tcpdump
-- `extract_features.py`: extrai features de um arquivo PCAP
-- `traffic_generator_legitimo.sh`: simula tráfego normal no cliente legítimo
-- `traffic_generator_malicioso.sh`: simula ataques no cliente malicioso
-- `merge_labeled_datasets.py`: junta datasets rotulados em um único CSV
-
-## Dependências
-
-No roteador:
-```bash
-sudo apt-get update
-sudo apt-get install -y tcpdump python3 python3-pip
-pip3 install scapy
-```
-
-Nos clientes:
-```bash
-sudo apt-get update
-sudo apt-get install -y curl wget dnsutils iputils-ping openssh-client
-```
-
-No cliente malicioso (já instalado pelo Ansible):
-```bash
-nmap
-hping3
-hydra
-```
-
-## Passo a passo detalhado para gerar o dataset real (com múltiplas execuções)
-
-### ⚠️ IMPORTANTE: Configuração e Preparação
-
-Antes de começar, certifique-se de que:
-
-1. **As VMs estão rodando:**
-   ```bash
-   vagrant status
-   # Deve mostrar: cliente_classico_1, cliente_malicioso, roteador, cliente_classico_2, servidor - all running
-   ```
-
-2. **O roteador tem 2 GB de RAM** (verificado no Vagrantfile)
-
-3. **Dependências no roteador:**
-   ```bash
-   vagrant ssh roteador
-   
-   # Dentro da VM roteador:
-   sudo apt-get update
-   sudo apt-get install -y tcpdump python3 python3-pip
-   pip3 install scapy
-   
-   # Verificar instalação
-   which tcpdump
-   python3 -c "import scapy; print('Scapy OK')"
-   ```
-
-4. **Dependências no cliente normal:**
-   ```bash
-   vagrant ssh cliente_classico_1
-   
-   # Dentro da VM:
-   sudo apt-get update
-   sudo apt-get install -y curl wget dnsutils iputils-ping openssh-client
-   exit
-   ```
-
-5. **Ferramentas já instaladas no cliente malicioso** (pelo Ansible):
-   - nmap
-   - hping3
-   - hydra
+Este documento apresenta o passo a passo completo para executar os scripts do projeto, desde a geração do tráfego na rede virtualizada até o treinamento comparativo de modelos de Machine Learning, escolha do melhor algoritmo e monitoramento em tempo real com Zabbix.
 
 ---
 
-## Fase 1: Capturar tráfego legítimo (ITERAÇÃO 1)
+## 📁 Estrutura de Pastas e Scripts
 
-### Passo 1.1: Abrir Terminal 1 - Roteador para captura
-
-```bash
-# No seu computador host (Windows/Linux/Mac):
-cd d:\faculdade\TCC  # ou seu caminho do projeto
-
-# Conectar ao roteador
-vagrant ssh roteador
-
-# Dentro da VM roteador:
-cd /vagrant
-mkdir -p datasets  # Criar pasta se não existir
 ```
-
-### Passo 1.2: Iniciar captura de pacotes
-
-No mesmo Terminal 1 do roteador, execute:
-
-```bash
-# Isso vai rodar por exatamente 1 hora e gerar um arquivo .pcap com timestamp
-bash script/capture_traffic.sh eth1
+script/
+├── 01_coleta/
+│   ├── capture_traffic.sh            # Captura pacotes espelhados no monitor (1h, 2h, 5h)
+│   ├── traffic_generator_legitimo.sh # Simula tráfego normal (HTTP, ICMP, sessões SSH)
+│   └── traffic_generator_malicioso.sh# Simula ataque contínuo de Brute Force SSH via Hydra
+│
+├── 02_processamento/
+│   ├── extract_features.py           # Extrator de features por fluxo via streaming (14 features)
+│   └── merge_labeled_datasets.py     # Consolida os CSVs em um dataset final rotulado
+│
+├── 03_treinamento/
+│   ├── train_model.py                # Treina Decision Tree (versão original simplificada)
+│   ├── evaluate_models.py            # Compara desempenho nas janelas de 1h, 2h e 5h
+│   └── treinar_comparativo_modelos.py# Treina MÚLTIPLOS modelos e gera gráficos comparativos (NOVO)
+│
+├── 04_monitoramento/
+│   └── ids_detector.py               # Sensor IDS em tempo real com alertas no Zabbix
+│
+├── pipeline_completo.sh              # Menu interativo que automatiza todo o fluxo
+├── capture_traffic.sh
+├── extract_features.py
+├── merge_labeled_datasets.py
+├── traffic_generator_legitimo.sh
+├── traffic_generator_malicioso.sh
+└── README.md                         # Este arquivo
 ```
-
-**Você verá:**
-```
-Iniciando captura de tráfego na interface eth1...
-Arquivo: /vagrant/datasets/trafego_20250827_143022.pcap
-Duração: 3600 segundos
-```
-
-✅ **Deixe rodando e abra outro terminal**
 
 ---
 
-### Passo 1.3: Abrir Terminal 2 - Cliente normal para gerar tráfego
+## 🚀 Passo a Passo de Execução
 
-Enquanto o Terminal 1 captura no roteador, em outro terminal do seu computador:
+Todos os comandos abaixo devem ser executados **dentro da VM `monitor`**, exceto o passo 1 que é feito no host Windows.
+
+### Pré-requisito: Ambiente Virtualizado
+
+As 4 VMs devem estar provisionadas e rodando:
+- `cliente_externo` (192.168.56.11)
+- `roteador` (192.168.56.254 / 57.254 / 58.254)
+- `servidor` (192.168.57.20)
+- `monitor` (192.168.57.12 / 58.12)
+
+No host Windows (PowerShell ou CMD):
+```bash
+cd D:\faculdade\TCC
+vagrant up
+```
+
+---
+
+### Passo 1: Conectar na VM monitor
 
 ```bash
-cd d:\faculdade\TCC
-
-# Conectar ao cliente normal
-vagrant ssh cliente_classico_1
-
-# Dentro da VM cliente:
+vagrant ssh monitor
 cd /vagrant
 ```
 
-### Passo 1.4: Gerar tráfego legítimo
-
-No Terminal 2, execute:
-
-```bash
-# Isso vai rodar por 1 hora gerando tráfego normal
-bash script/traffic_generator_legitimo.sh
-```
-
-**Você verá:**
-```
-Iniciando geração de tráfego legítimo por 3600 segundos...
-Alvo: servidor em 192.168.57.20
-[14:30:22] Gerando HTTP requests...
-[14:30:22] Gerando DNS queries...
-[14:30:22] Gerando ICMP...
-[14:30:22] Tentando conexão SSH...
-```
-
-✅ **Deixe rodando também. Agora ambos estão capturando e gerando simultaneamente por 1 hora**
-
-**Aguarde ~1 hora** até que ambos os terminais terminem.
+A pasta do projeto está sincronizada automaticamente em `/vagrant` dentro da VM.
 
 ---
 
-### Passo 1.5: Extrair features do PCAP capturado
+### Passo 2: Verificar o dataset disponível
 
-Depois que os 2 scripts terminarem, volte ao **Terminal 1 do roteador** e execute:
+Você já possui capturas feitas. Verifique quais datasets existem:
 
 ```bash
-# Dentro do roteador (você ainda está em /vagrant):
-
-# Listar os PCAPs gerados para confirmar
-ls -lh datasets/*.pcap
-
-# Você deve ver algo como:
-# -rw-r--r-- ... 250M ... datasets/trafego_20250827_143022.pcap
-
-# Extrair features (use o nome do seu arquivo PCAP)
-python3 script/extract_features.py --pcap datasets/trafego_20250827_143022.pcap
-
-# Isso vai gerar automaticamente:
-# datasets/trafego_20250827_143022_features_20250827_150122.csv
+ls -lh datasets/2_horas/
 ```
 
-**Você verá:**
+Arquivo esperado para treinamento:
 ```
-Lendo arquivo PCAP: datasets/trafego_20250827_143022.pcap
-Total de pacotes lidos: 45821
-Total de fluxos identificados: 312
-Fluxos processados com sucesso: 312
-CSV gerado em: datasets/trafego_20250827_143022_features_20250827_150122.csv
+datasets/2_horas/dataset_final_tcc.csv
+```
 
-⚠️  IMPORTANTE: Rotule manualmente o arquivo!
-   - Abra o arquivo CSV
-   - Na coluna 'label', preencha:
-     0 = tráfego legítimo
-     1 = tráfego malicioso
-```
+Se esse arquivo não existir, você precisa primeiro gerar as coletas (Passo 2 alternativo abaixo) ou usar um dataset já pronto.
 
 ---
 
-### Passo 1.6: Rotular o arquivo como LEGÍTIMO (0)
+### Passo 2 (alternativo): Gerar e capturar tráfego (se ainda não tiver datasets)
 
-Ainda no **Terminal 1 do roteador**:
+Este passo é necessário apenas se você não tiver os PCAPs/CSVs prontos.
 
+#### 2a. Captura de tráfego legítimo (2 terminal simultâneos)
+
+**Terminal 1 (monitor - captura):**
 ```bash
-# Copie e cole este comando Python completo no Terminal:
-python3 << 'EOF'
-import csv
-import glob
-
-# Encontra o CSV mais recente gerado
-csv_files = glob.glob('/vagrant/datasets/trafego_*_features_*.csv')
-if csv_files:
-    latest_csv = sorted(csv_files)[-1]  # Pega o mais recente
-    print(f"Rotulando: {latest_csv}")
-    
-    with open(latest_csv, 'r', newline='', encoding='utf-8') as f:
-        reader = csv.reader(f)
-        header = next(reader)
-        linhas = list(reader)
-    
-    # Preenche label com 0 (legítimo)
-    for linha in linhas:
-        linha[-1] = '0'
-    
-    # Salva com novo nome
-    output = latest_csv.replace('.csv', '_rotulado.csv')
-    with open(output, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.writer(f)
-        writer.writerow(header)
-        writer.writerows(linhas)
-    
-    print(f"✅ Rotulado e salvo como: {output}")
-    print(f"Total de fluxos: {len(linhas)}")
-else:
-    print("❌ Nenhum CSV encontrado!")
-EOF
+bash script/01_coleta/capture_traffic.sh 2h eth2 legitimo
 ```
 
-**Resultado esperado:**
-```
-Rotulando: /vagrant/datasets/trafego_20250827_143022_features_20250827_150122.csv
-✅ Rotulado e salvo como: /vagrant/datasets/trafego_20250827_143022_features_20250827_150122_rotulado.csv
-Total de fluxos: 312
-```
-
-✅ **Fim da ITERAÇÃO 1 de tráfego legítimo**
-
----
-
-## Repetir ITERAÇÃO 2 e 3 de tráfego legítimo
-
-Repita os passos 1.1 a 1.6 **mais 2 vezes**.
-
-Os timestamps garantem que cada execução gera novos arquivos:
-- `trafego_20250827_160145.pcap` (iteração 2)
-- `trafego_20250827_170356.pcap` (iteração 3)
-
-Você terá **3 arquivos rotulados** ao final:
-```
-datasets/trafego_20250827_143022_features_20250827_150122_rotulado.csv
-datasets/trafego_20250827_160145_features_20250827_163245_rotulado.csv
-datasets/trafego_20250827_170356_features_20250827_173456_rotulado.csv
-```
-
----
-
-## Fase 2: Capturar tráfego malicioso (ITERAÇÃO 1)
-
-### Passo 2.1: Abrir Terminal 1 - Roteador para captura
-
-No Terminal 1 do roteador (ou reconecte):
-
+**Terminal 2 (cliente_externo - gera tráfego):**
 ```bash
-vagrant ssh roteador
+vagrant ssh cliente_externo
 cd /vagrant
+bash script/01_coleta/traffic_generator_legitimo.sh 2h
 ```
 
-### Passo 2.2: Iniciar captura
+#### 2b. Captura de tráfego malicioso (Brute Force SSH)
 
+**Terminal 1 (monitor - captura):**
 ```bash
-bash script/capture_traffic.sh eth1
+bash script/01_coleta/capture_traffic.sh 2h eth2 bruteforce
 ```
 
-✅ **Deixe rodando**
-
----
-
-### Passo 2.3: Abrir Terminal 2 - Cliente malicioso para gerar ataques
-
-Em outro terminal:
-
+**Terminal 2 (cliente_externo - gera ataque):**
 ```bash
-cd d:\faculdade\TCC
-vagrant ssh cliente_malicioso
+vagrant ssh cliente_externo
 cd /vagrant
+bash script/01_coleta/traffic_generator_malicioso.sh 2h
 ```
 
-### Passo 2.4: Gerar tráfego malicioso
-
-```bash
-bash script/traffic_generator_malicioso.sh
-```
-
-**Você verá:**
-```
-Iniciando geração de tráfego malicioso por 3600 segundos...
-Alvo: servidor em 192.168.57.20 e cliente em 192.168.57.12
-[15:00:00] Executando port scan...
-[15:00:00] Gerando SYN flood...
-[15:00:00] Tentando brute force SSH...
-[15:00:00] Varredura UDP...
-```
-
-✅ **Deixe rodando. Aguarde ~1 hora**
+> ⏱️ Você pode repetir para `1h` ou `5h` conforme desejar comparar janelas temporais.
 
 ---
 
-### Passo 2.5: Extrair features
+### Passo 3: Extrair features dos PCAPs (PCAP → CSV)
 
-No **Terminal 1 do roteador**, após ambos terminarem:
+Dentro da VM `monitor`, converta os arquivos PCAP capturados em CSVs de features:
 
 ```bash
-# Listar os PCAPs
-ls -lh datasets/*.pcap | tail -3
+# Exemplo para o tráfego legítimo mais recente
+PCAP_LEGITIMO=$(find datasets -maxdepth 1 -type f -name 'trafego_legitimo_*.pcap' | sort | tail -n 1)
+python3 script/02_processamento/extract_features.py \
+    --pcap "$PCAP_LEGITIMO" \
+    --output datasets/legitimo_features.csv \
+    --label 0
 
-# Extrair do mais recente (tráfego malicioso)
-python3 script/extract_features.py --pcap datasets/trafego_XXXXXXX_XXXXXX.pcap
+# Exemplo para o tráfego malicioso mais recente
+PCAP_BRUTEFORCE=$(find datasets -maxdepth 1 -type f -name 'trafego_bruteforce_*.pcap' | sort | tail -n 1)
+python3 script/02_processamento/extract_features.py \
+    --pcap "$PCAP_BRUTEFORCE" \
+    --output datasets/bruteforce_features.csv \
+    --label 1
 ```
 
-**Você verá:**
-```
-Total de fluxos identificados: 287
-Fluxos processados com sucesso: 287
-CSV gerado em: datasets/trafego_XXXXXXX_XXXXXX_features_XXXXXXX_XXXXXX.csv
-```
+O extrator usa `PcapReader` (streaming) com idle timeout de 30 segundos, processando grandes capturas com baixo consumo de RAM.
 
 ---
 
-### Passo 2.6: Rotular o arquivo como MALICIOSO (1)
+### Passo 4: Consolidar dataset final (Merge)
 
-Ainda no **Terminal 1 do roteador**:
+Une os CSVs legítimo e malicioso em um único dataset rotulado:
 
 ```bash
-python3 << 'EOF'
-import csv
-import glob
-
-csv_files = glob.glob('/vagrant/datasets/trafego_*_features_*.csv')
-if csv_files:
-    latest_csv = sorted(csv_files)[-1]
-    print(f"Rotulando como MALICIOSO: {latest_csv}")
-    
-    with open(latest_csv, 'r', newline='', encoding='utf-8') as f:
-        reader = csv.reader(f)
-        header = next(reader)
-        linhas = list(reader)
-    
-    # Preenche label com 1 (malicioso)
-    for linha in linhas:
-        linha[-1] = '1'
-    
-    output = latest_csv.replace('.csv', '_rotulado.csv')
-    with open(output, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.writer(f)
-        writer.writerow(header)
-        writer.writerows(linhas)
-    
-    print(f"✅ Salvo como: {output}")
-    print(f"Total de fluxos maliciosos: {len(linhas)}")
-else:
-    print("❌ Nenhum CSV encontrado!")
-EOF
+python3 script/02_processamento/merge_labeled_datasets.py \
+    --legitimo datasets/*legitimo*_features*.csv \
+    --malicioso datasets/*bruteforce*_features*.csv \
+    --saida datasets/2_horas/dataset_final_tcc.csv
 ```
 
-✅ **Fim da ITERAÇÃO 1 de tráfego malicioso**
+O script exibirá a contagem de amostras e a distribuição percentual entre as classes (ex: 57,76% ataque, 42,24% benigno).
 
 ---
 
-## Repetir ITERAÇÃO 2 e 3 de tráfego malicioso
+### Passo 5: Treinamento comparativo de modelos de ML (FOCO ATUAL)
 
-Repita os passos 2.1 a 2.6 **mais 2 vezes**.
+Este é o passo onde você treina **vários modelos**, compara métricas, gera gráficos e escolhe o melhor para o IDS.
 
-Você terá **3 arquivos rotulados de malicioso** ao final.
+#### 5a. Instalar dependências de visualização (primeira vez apenas)
+
+```bash
+pip3 install matplotlib seaborn
+```
+
+Opcional, se quiser incluir XGBoost na comparação:
+```bash
+pip3 install xgboost
+```
+
+#### 5b. Executar o treinamento comparativo
+
+Use o dataset de 2 horas que você já possui:
+
+```bash
+python3 script/03_treinamento/treinar_comparativo_modelos.py \
+    --dataset datasets/2_horas/dataset_final_tcc.csv \
+    --graficos datasets/resultados_comparativo
+```
+
+> ℹ️  Este script **não escolhe automaticamente o melhor modelo** e **não salva nenhum arquivo .joblib**.  
+> Ele apenas treina todos os modelos, exibe as métricas no terminal, salva o relatório em CSV e gera os gráficos para você analisar e escolher manualmente.
+
+#### 5c. O que o script faz automaticamente
+
+| Ação | Descrição |
+|------|-----------|
+| Treina 6 modelos | Decision Tree, Random Forest, Regressão Logística, SVM, Naive Bayes, KNN (+ XGBoost se instalado) |
+| Divide dados | 80% treino, 20% teste (estratificado) |
+| Calcula métricas | Acurácia, Precisão, Recall, F1-Score, FPR, tempo de treino e inferência |
+| Gera relatório CSV | `datasets/resultados_comparativo/relatorio_comparativo.csv` |
+| Gera gráfico comparativo | `comparativo_todos_modelos.png` — todos os modelos lado a lado |
+| Gera gráfico individual | `metricas_<modelo>.png` — um gráfico separado para cada modelo |
+
+#### 5d. Interpretando a saída no terminal
+
+Ao final, você verá uma tabela semelhante a esta:
+
+```
+================================================================================
+ [TABELA COMPARATIVA FINAL]
+================================================================================
+                 Modelo  Acurácia  Precisão    Recall  F1-Score  FPR (%)  Inferência (ms/fluxo)
+0     Random Forest    0.9823     0.9750     0.9900     0.9824   1.25          0.0450
+1  Decision Tree       0.9645     0.9500     0.9800     0.9648   2.10          0.0120
+2   Regressão Logística 0.9412     0.9200     0.9600     0.9398   3.45          0.0310
+...
+```
+
+**Como escolher o melhor modelo:**
+- **F1-Score**: priorize o mais alto (equilíbrio entre precisão e recall).
+- **Recall da classe 1 (ataque)**: quanto maior, menos ataques passam batido.
+- **FPR (%)**: quanto menor, menos falsos alarmes no Zabbix.
+- **Inferência (ms/fluxo)**: para tempo real na borda, quanto menor melhor.
+
+Após analisar a tabela e os gráficos, você escolhe manualmente qual modelo usar.
 
 ---
 
-## Fase 3: Verificar e listar todos os arquivos
+### Passo 6: Usar o modelo escolhido no IDS em tempo real
 
-No **Terminal 1 do roteador**:
+Após analisar a tabela e os gráficos, escolha qual modelo deseja usar.
+Salve esse modelo com o nome esperado pelo `ids_detector.py` (exemplo: se escolheu Random Forest, treine apenas ele ou renomeie o arquivo):
 
 ```bash
-# Listar todos os arquivos rotulados
-ls -lh datasets/*_rotulado.csv
-
-# Resultado esperado:
-# 6 arquivos no total
-# datasets/trafego_20250827_143022_features_20250827_150122_rotulado.csv (legítimo)
-# datasets/trafego_20250827_160145_features_20250827_163245_rotulado.csv (legítimo)
-# datasets/trafego_20250827_170356_features_20250827_173456_rotulado.csv (legítimo)
-# datasets/trafego_20250827_180567_features_20250827_183667_rotulado.csv (malicioso)
-# datasets/trafego_20250827_190678_features_20250827_193778_rotulado.csv (malicioso)
-# datasets/trafego_20250827_200789_features_20250827_203889_rotulado.csv (malicioso)
+# Exemplo: usando o modelo Decision Tree já existente no projeto
+sudo python3 script/04_monitoramento/ids_detector.py \
+    --interface eth2 \
+    --model script/03_treinamento/ids_decision_tree.joblib
 ```
+
+Ou, se quiser salvar um modelo específico com um nome fixo, treine esse modelo individualmente (usando o `train_model.py` original) e então aponte o IDS para ele.
+
+Quando houver ataque de Brute Force SSH na rede:
+1. O sensor detecta o fluxo anômalo em tempo real.
+2. Registra alerta no terminal e em `/var/log/tcc_ids_alerts.log`.
+3. Dispara notificação via `zabbix_sender` para o Zabbix Server.
+4. Aplica throttling (máximo 1 alerta a cada 5s por IP atacante).
+
+Para testar, rode o gerador malicioso na `cliente_externo` enquanto o IDS está ativo.
 
 ---
 
-## Fase 4: Combinar todos os arquivos rotulados em um dataset final
+### Passo 7: Comparativo acadêmico 1h vs 2h vs 5h
 
-No **Terminal 1 do roteador**:
+Se você gerou datasets para as três janelas temporais, gere a tabela comparativa para a monografia:
 
 ```bash
-python3 << 'EOF'
-import csv
-import glob
-import os
-
-# Encontra todos os arquivos rotulados
-rotulados = sorted(glob.glob('/vagrant/datasets/*_rotulado.csv'))
-
-print(f"Encontrados {len(rotulados)} arquivos rotulados:")
-for f in rotulados:
-    label = open(f).readlines()[1].split(',')[-1].strip()
-    print(f"  - {os.path.basename(f)} (label: {label})")
-
-if len(rotulados) < 2:
-    print("❌ Precisa de pelo menos 2 arquivos rotulados!")
-    exit(1)
-
-# Combina todos
-cabecalho = None
-todas_as_linhas = []
-
-for arquivo in rotulados:
-    with open(arquivo, 'r', newline='', encoding='utf-8') as f:
-        reader = csv.reader(f)
-        if cabecalho is None:
-            cabecalho = next(reader)
-        else:
-            next(reader)  # skip header
-        todas_as_linhas.extend(list(reader))
-
-# Salva dataset final
-output = '/vagrant/datasets/dataset_completo.csv'
-with open(output, 'w', newline='', encoding='utf-8') as f:
-    writer = csv.writer(f)
-    writer.writerow(cabecalho)
-    writer.writerows(todas_as_linhas)
-
-print(f"\n✅ Dataset final gerado: {output}")
-print(f"Total de fluxos: {len(todas_as_linhas)}")
-
-# Conta legítimos vs maliciosos
-with open(output) as f:
-    reader = csv.reader(f)
-    next(reader)  # skip header
-    legit = sum(1 for row in reader if row[-1] == '0')
-    
-with open(output) as f:
-    reader = csv.reader(f)
-    next(reader)
-    mal = sum(1 for row in reader if row[-1] == '1')
-
-print(f"  - Tráfego legítimo: {legit} fluxos")
-print(f"  - Tráfego malicioso: {mal} fluxos")
-EOF
+python3 script/03_treinamento/evaluate_models.py \
+    --ds1h datasets/dataset_1h.csv \
+    --ds2h datasets/dataset_2h.csv \
+    --ds5h datasets/dataset_5h.csv
 ```
 
-**Resultado esperado:**
-```
-Encontrados 6 arquivos rotulados:
-  - trafego_20250827_143022_features_20250827_150122_rotulado.csv (label: 0)
-  - trafego_20250827_160145_features_20250827_163245_rotulado.csv (label: 0)
-  - trafego_20250827_170356_features_20250827_173456_rotulado.csv (label: 0)
-  - trafego_20250827_180567_features_20250827_183667_rotulado.csv (label: 1)
-  - trafego_20250827_190678_features_20250827_193778_rotulado.csv (label: 1)
-  - trafego_20250827_200789_features_20250827_203889_rotulado.csv (label: 1)
-
-✅ Dataset final gerado: /vagrant/datasets/dataset_completo.csv
-Total de fluxos: 1847
-  - Tráfego legítimo: 936 fluxos
-  - Tráfego malicioso: 911 fluxos
-```
-
-✅ **Seu dataset está pronto para treinar o modelo!**
+Essa tabela pode ser copiada diretamente para o capítulo de Resultados.
 
 ---
 
-## Observações
-
-- O arquivo CSV final `dataset_completo.csv` contém os 12 features + label (0 ou 1)
-- Cada linha representa um fluxo de rede capturado
-- O label indica se o fluxo foi legítimo (0) ou malicioso (1)
-- Este dataset será usado para treinar o modelo Decision Tree
-
-## Interfaces de rede no roteador
-
-- `eth0`: NAT (conexão com o host)
-- `eth1`: rede externa (192.168.56.0/24) com cliente_classico_1 e cliente_malicioso
-- `eth2`: rede interna (192.168.57.0/24) com cliente_classico_2 e servidor
-
-Você pode capturar em `eth1`, `eth2` ou ambas (use `any`):
+## ⚡ Atalho: Menu Interativo (`pipeline_completo.sh)
 
 ```bash
-bash script/capture_traffic.sh any datasets/trafego_completo.pcap 1800
-```
-
-## Troubleshooting
-
-Se a extração de features falhar com erro de scapy:
-
-```bash
-pip3 install --upgrade scapy
-```
-
-Se tcpdump pedir permissões:
-
-```bash
-sudo bash script/capture_traffic.sh eth1 datasets/trafego.pcap 1800
-```
-```
-
-Esse comando roda continuamente e só para quando você pressionar `Ctrl + C`.
-
-### 2) Gerar o dataset malicioso no cliente atacante
-
-No terminal da VM `cliente_malicioso` execute:
-
-```bash
+vagrant ssh monitor
 cd /vagrant
-python3 script/generate_malicioso.py --output datasets/trafego_malicioso.csv --intervalo-segundos 0.5
+bash script/pipeline_completo.sh
 ```
 
-Esse também roda até você interromper manualmente.
+O menu oferece:
+1. Coleta de tráfego legítimo
+2. Coleta de brute force SSH
+3. Extração de features dos PCAPs
+4. Consolidação de datasets rotulados
+5. Treinamento do modelo Decision Tree (original)
+6. Avaliação comparativa (1h vs 2h vs 5h)
+7. Iniciar IDS em tempo real
+8. Teste rápido de validação (60s)
+9. Listar datasets e arquivos
+0. Sair
 
-### 3) Copiar os arquivos CSV para o roteador
+---
 
-Depois de gerar os arquivos, copie ambos para a mesma pasta no `roteador`:
+## 📊 Gráficos Gerados (para a monografia)
 
-```bash
-scp vagrant@192.168.56.11:/vagrant/datasets/trafego_legitimo.csv /vagrant/datasets/
-scp vagrant@192.168.56.66:/vagrant/datasets/trafego_malicioso.csv /vagrant/datasets/
-```
+Após o Passo 5, verifique a pasta `datasets/resultados_comparativo/`:
 
-### 4) Juntar os dois datasets
+| Arquivo | Uso na monografia |
+|---------|-------------------|
+| `barras_comparativo_metricas.png` | Comparativo visual de acurácia, precisão, recall, F1 entre modelos |
+| `matriz_confusao_todos.png` | Matrizes de confusão de todos os modelos em uma grade |
+| `matriz_confusao_<modelo>.png` | Matriz detalhada de cada modelo individualmente |
+| `curvas_roc.png` | Curvas ROC com AUC para modelos probabilísticos |
+| `importancia_features_<modelo>.png` | Top 10 features mais relevantes (para árvores) |
+| `relatorio_comparativo.csv` | Tabela pronta para copiar para Excel/LibreOffice e monografia |
 
-No terminal do `roteador` ou em outra máquina central:
+---
 
-```bash
-cd /vagrant
-python3 script/merge_datasets.py --legitimo datasets/trafego_legitimo.csv --malicioso datasets/trafego_malicioso.csv --saida datasets/dataset_completo.csv
-```
+## 🧠 Critérios de Viabilidade do TCC
 
-## Observações
+| Critério | Valor alvo |
+|----------|------------|
+| Acurácia mínima | 85% |
+| Precisão média mínima | 90% |
+| Recall mínimo por classe | 80% |
+| Falsos positivos | < 5% |
+| Tempo de inferência | < 50ms por fluxo |
+| Memória do modelo | < 100 MB |
+| CPU overhead no roteador | < 15% |
 
-- Os scripts criam a pasta de saída automaticamente.
-- O comportamento padrão é contínuo: eles ficam gerando até você mandar parar com `Ctrl + C`.
-- Se quiser limitar manualmente por quantidade, use `--max-registros`, por exemplo:
+---
 
-```bash
-python3 script/generate_legitimo.py --output datasets/trafego_legitimo.csv --intervalo-segundos 0.5 --max-registros 5000
-```
+## 📝 Justificativa Acadêmica (Banca)
 
-- O arquivo final `dataset_completo.csv` será usado para treinar o modelo de Machine Learning.
+Se a banca perguntar por que não usou técnicas de balanceamento (SMOTE, undersampling, `class_weight`):
 
-## Exemplo de uso rapido
+> *"O dataset apresentou distribuição de 57,76% ataque e 42,24% benigno, caracterizando desbalanceamento leve (menor que 60/40). Optou-se por treinar os modelos sem técnicas de balanceamento, visando manter a simplicidade do método, a reprodutibilidade dos resultados e evitar a introdução de dados sintéticos que não representam tráfego real da rede. As métricas foram avaliadas por classe (precisão, recall e F1 de cada uma), não apenas a acurácia global."*
 
-```bash
-# Cliente legítimo
-cd /vagrant
-python3 script/generate_legitimo.py --output datasets/trafego_legitimo.csv --intervalo-segundos 0.5
+---
 
-# Cliente malicioso
-cd /vagrant
-python3 script/generate_malicioso.py --output datasets/trafego_malicioso.csv --intervalo-segundos 0.5
+## 🔧 Solução de Problemas Comuns
 
-# Roteador ou host central
-cd /vagrant
-python3 script/merge_datasets.py --legitimo datasets/trafego_legitimo.csv --malicioso datasets/trafego_malicioso.csv --saida datasets/dataset_completo.csv
-```
+| Problema | Solução |
+|----------|---------|
+| `No module named 'matplotlib'` | Rode `pip3 install matplotlib seaborn` |
+| `Arquivo CSV não encontrado` | Verifique se está em `/vagrant/datasets/2_horas/dataset_final_tcc.csv` |
+| `Modelo não carrega na VM` | Certifique-se de que `scikit-learn`, `joblib`, `pandas` e `numpy` estão instalados na VM (já vêm no playbook Ansible) |
+| `IDS não detecta ataque` | Verifique se a interface `eth2` está em modo promíscuo e se o tcpdump está capturando na `monitor` |
+| `Zabbix não recebe alerta` | Confirme que `zabbix-server` e `apache2` estão rodando na VM monitor |
+
+---
+
+## 📄 Arquivos Principais do Projeto
+
+- `proposta_TCC.txt` — Especificação técnica completa (topologia, endereçamento, regras tc, features, modelos, métricas)
+- `andamento_atualizado.txt` — Status do projeto e checklist de execução
+- `Vagrantfile` — Definição das 4 VMs
+- `ansible/playbook.yml` — Provisionamento automático das VMs
+- `regulamento/regras-TCC-CSRTC-2018.pdf` — Regulamento do curso

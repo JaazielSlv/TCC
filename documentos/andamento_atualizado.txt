@@ -27,13 +27,12 @@ ESTADO ATUAL - FASE 1 CONCLUIDA:
 =================================
 
 O ambiente virtual foi criado e provisionado com sucesso no Windows.
-Todas as 5 VMs estao operacionais.
+O laboratorio foi reduzido para 4 VMs: cliente_externo, roteador, servidor e monitor.
 
 VMs provisionadas:
-- cliente_classico_1: ferramentas de rede + rota para rede interna
-- cliente_malicioso: ferramentas de rede + rota + nmap, hydra, hping3
+- cliente_externo: ferramentas de rede + rota + hydra para brute force SSH
 - roteador: ferramentas de rede + IP forwarding habilitado
-- cliente_classico_2: ferramentas de rede + rota para rede externa
+- monitor: monitoramento pela interface espelhada + Zabbix
 - servidor: ferramentas de rede + rota + nginx + SSH
 
 ARQUITETURA DO PROVISIONAMENTO:
@@ -48,21 +47,18 @@ TESTES REALIZADOS - FASE 1 VALIDADA:
 Todos os testes de conectividade e servicos passaram com sucesso.
 
 Conectividade na rede externa:
-- cliente_classico_1 -> cliente_malicioso (56.11 -> 56.66): OK (0% loss)
-- cliente_classico_1 -> roteador WAN (56.11 -> 56.254): OK (0% loss)
+- cliente_externo -> roteador WAN (56.11 -> 56.254): OK (0% loss)
 
 Roteamento entre redes (via roteador):
-- cliente_classico_1 -> cliente_classico_2 (56.11 -> 57.12): OK (ttl=63, roteando)
-- cliente_classico_1 -> servidor (56.11 -> 57.20): OK (ttl=63, roteando)
+- cliente_externo -> monitor (56.11 -> 57.12): OK (ttl=63, roteando)
+- cliente_externo -> servidor (56.11 -> 57.20): OK (ttl=63, roteando)
 
 Servicos:
 - nginx no servidor: respondendo HTTP corretamente
 - SSH no servidor: funcionando
 - IP forwarding no roteador: habilitado (valor 1)
 
-Ferramentas instaladas no cliente_malicioso:
-- nmap 7.80
-- hping3 3.0.0-alpha-2
+Ferramenta instalada no cliente_externo:
 - hydra 9.2
 
 PROXIMAS ETAPAS:
@@ -70,7 +66,7 @@ PROXIMAS ETAPAS:
 
 FASE 2: Geracao de trafego e coleta de dados
 - Gerar trafego legitimo (HTTP, DNS, ICMP)
-- Gerar ataques: SYN Flood, Port Scan, Brute Force SSH
+- Gerar ataque: Brute Force SSH
 - Capturar pacotes com tcpdump -> .pcap
 - Converter para fluxos de rede
 
@@ -86,7 +82,7 @@ FASE 3: Extracao de caracteristicas (features)
 
 FASE 4: Criacao do dataset proprio e treinamento
 - Dataset proprio gerado no laboratorio (~2500 amostras)
-- Labels: 0=Benigno, 1=SYN_FLOOD, 2=PORT_SCAN, 3=BRUTE_FORCE
+- Labels: 0=Benigno, 1=BRUTE_FORCE
 - Treinamento com Decision Tree (scikit-learn)
 - Avaliacao: acuracia, precisao, recall, F1-score
 
