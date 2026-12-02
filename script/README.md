@@ -1,172 +1,64 @@
-# Guia de Execução: Pipeline de Dados e Machine Learning do TCC
+# Guia de Execução - TCC: Sistema de Detecção de Intrusão (IDS)
 
-Este documento apresenta o passo a passo completo para executar os scripts do projeto, desde a geração do tráfego na rede virtualizada até o treinamento comparativo de modelos de Machine Learning, escolha do melhor algoritmo e monitoramento em tempo real com Zabbix.
+Este documento é um **roteiro passo a passo** para executar o projeto do TCC, desde a coleta de dados até a escolha do melhor modelo de Machine Learning para o IDS.
 
 ---
 
-## 📁 Estrutura de Pastas e Scripts
+## 📋 Visão Geral do Projeto
+
+O objetivo é detectar ataques de **Brute Force SSH** usando Machine Learning. O fluxo é:
 
 ```
-script/
-├── 01_coleta/
-│   ├── capture_traffic.sh            # Captura pacotes espelhados no monitor (1h, 2h, 5h)
-│   ├── traffic_generator_legitimo.sh # Simula tráfego normal (HTTP, ICMP, sessões SSH)
-│   └── traffic_generator_malicioso.sh# Simula ataque contínuo de Brute Force SSH via Hydra
-│
-├── 02_processamento/
-│   ├── extract_features.py           # Extrator de features por fluxo via streaming (14 features)
-│   └── merge_labeled_datasets.py     # Consolida os CSVs em um dataset final rotulado
-│
-├── 03_treinamento/
-│   ├── train_model.py                # Treina Decision Tree (versão original simplificada)
-│   ├── evaluate_models.py            # Compara desempenho nas janelas de 1h, 2h e 5h
-│   └── treinar_comparativo_modelos.py# Treina MÚLTIPLOS modelos e gera gráficos comparativos (NOVO)
-│
-├── 04_monitoramento/
-│   └── ids_detector.py               # Sensor IDS em tempo real com alertas no Zabbix
-│
-├── pipeline_completo.sh              # Menu interativo que automatiza todo o fluxo
-├── capture_traffic.sh
-├── extract_features.py
-├── merge_labeled_datasets.py
-├── traffic_generator_legitimo.sh
-├── traffic_generator_malicioso.sh
-└── README.md                         # Este arquivo
+1. Coleta de tráfego (PCAP)  →  2. Extração de features (CSV)
+                                    ↓
+3. Treinamento + medição de recursos  →  4. Escolha do melhor modelo
+                                    ↓
+5. Implantação no IDS em tempo real com Zabbix
 ```
 
 ---
 
-## 🚀 Passo a Passo de Execução
+## 🖥️ Ambiente
 
-Todos os comandos abaixo devem ser executados **dentro da VM `monitor`**, exceto o passo 1 que é feito no host Windows.
+As 4 máquinas virtuais (Vagrant + VirtualBox):
+- `cliente_externo` (192.168.56.11) — gera tráfego legítimo e ataque
+- `roteador` (192.168.56.254 / 57.254 / 58.254) — espelha o tráfego
+- `servidor` (192.168.57.20) — alvo (Nginx + SSH)
+- `monitor` (192.168.57.12 / 58.12) — roda o IDS e o Zabbix
 
-### Pré-requisito: Ambiente Virtualizado
-
-As 4 VMs devem estar provisionadas e rodando:
-- `cliente_externo` (192.168.56.11)
-- `roteador` (192.168.56.254 / 57.254 / 58.254)
-- `servidor` (192.168.57.20)
-- `monitor` (192.168.57.12 / 58.12)
-
-No host Windows (PowerShell ou CMD):
-```bash
-cd D:\faculdade\TCC
-vagrant up
-```
-
----
-
-### Passo 1: Conectar na VM monitor
-
+Todos os comandos abaixo são executados **dentro da VM `monitor`**:
 ```bash
 vagrant ssh monitor
 cd /vagrant
 ```
 
-A pasta do projeto está sincronizada automaticamente em `/vagrant` dentro da VM.
+---
+
+## Passo 1: Verificar se o dataset existe
+
+Você já possui o dataset de 2 horas pronto. Confirme:
+
+```bash
+ls -lh datasets/2_horas/dataset_final_tcc.csv
+```
+
+Se não existir, você precisa primeiro gerar as coletas de tráfego (Passo 0, veja o final deste arquivo).
 
 ---
 
-### Passo 2: Verificar o dataset disponível
+## Passo 2: Gerar CSV com métricas de cada modelo como IDS (FOCO ATUAL)
 
-Você já possui capturas feitas. Verifique quais datasets existem:
+Este passo gera um **arquivo CSV** com todas as métricas de cada modelo. Ele é dividido em **dois scripts**:
 
-```bash
-ls -lh datasets/2_horas/
-```
+1. **Script 1**: Treina os modelos, simula cada um como IDS e salva o CSV
+2. **Script 2**: Lê o CSV e gera todos os gráficos
 
-Arquivo esperado para treinamento:
-```
-datasets/2_horas/dataset_final_tcc.csv
-```
+Essa separação deixa mais simples de explicar na banca: primeiro você gera os dados, depois gera as visualizações.
 
-Se esse arquivo não existir, você precisa primeiro gerar as coletas (Passo 2 alternativo abaixo) ou usar um dataset já pronto.
-
----
-
-### Passo 2 (alternativo): Gerar e capturar tráfego (se ainda não tiver datasets)
-
-Este passo é necessário apenas se você não tiver os PCAPs/CSVs prontos.
-
-#### 2a. Captura de tráfego legítimo (2 terminal simultâneos)
-
-**Terminal 1 (monitor - captura):**
-```bash
-bash script/01_coleta/capture_traffic.sh 2h eth2 legitimo
-```
-
-**Terminal 2 (cliente_externo - gera tráfego):**
-```bash
-vagrant ssh cliente_externo
-cd /vagrant
-bash script/01_coleta/traffic_generator_legitimo.sh 2h
-```
-
-#### 2b. Captura de tráfego malicioso (Brute Force SSH)
-
-**Terminal 1 (monitor - captura):**
-```bash
-bash script/01_coleta/capture_traffic.sh 2h eth2 bruteforce
-```
-
-**Terminal 2 (cliente_externo - gera ataque):**
-```bash
-vagrant ssh cliente_externo
-cd /vagrant
-bash script/01_coleta/traffic_generator_malicioso.sh 2h
-```
-
-> ⏱️ Você pode repetir para `1h` ou `5h` conforme desejar comparar janelas temporais.
-
----
-
-### Passo 3: Extrair features dos PCAPs (PCAP → CSV)
-
-Dentro da VM `monitor`, converta os arquivos PCAP capturados em CSVs de features:
+### 2a. Instalar dependências (primeira vez apenas)
 
 ```bash
-# Exemplo para o tráfego legítimo mais recente
-PCAP_LEGITIMO=$(find datasets -maxdepth 1 -type f -name 'trafego_legitimo_*.pcap' | sort | tail -n 1)
-python3 script/02_processamento/extract_features.py \
-    --pcap "$PCAP_LEGITIMO" \
-    --output datasets/legitimo_features.csv \
-    --label 0
-
-# Exemplo para o tráfego malicioso mais recente
-PCAP_BRUTEFORCE=$(find datasets -maxdepth 1 -type f -name 'trafego_bruteforce_*.pcap' | sort | tail -n 1)
-python3 script/02_processamento/extract_features.py \
-    --pcap "$PCAP_BRUTEFORCE" \
-    --output datasets/bruteforce_features.csv \
-    --label 1
-```
-
-O extrator usa `PcapReader` (streaming) com idle timeout de 30 segundos, processando grandes capturas com baixo consumo de RAM.
-
----
-
-### Passo 4: Consolidar dataset final (Merge)
-
-Une os CSVs legítimo e malicioso em um único dataset rotulado:
-
-```bash
-python3 script/02_processamento/merge_labeled_datasets.py \
-    --legitimo datasets/*legitimo*_features*.csv \
-    --malicioso datasets/*bruteforce*_features*.csv \
-    --saida datasets/2_horas/dataset_final_tcc.csv
-```
-
-O script exibirá a contagem de amostras e a distribuição percentual entre as classes (ex: 57,76% ataque, 42,24% benigno).
-
----
-
-### Passo 5: Treinamento comparativo de modelos de ML (FOCO ATUAL)
-
-Este é o passo onde você treina **vários modelos**, compara métricas, gera gráficos e escolhe o melhor para o IDS.
-
-#### 5a. Instalar dependências de visualização (primeira vez apenas)
-
-```bash
-pip3 install matplotlib seaborn
+pip3 install matplotlib seaborn psutil
 ```
 
 Opcional, se quiser incluir XGBoost na comparação:
@@ -174,132 +66,137 @@ Opcional, se quiser incluir XGBoost na comparação:
 pip3 install xgboost
 ```
 
-#### 5b. Executar o treinamento comparativo
+### 2b. Executar o Script 1 — Gerar CSV de métricas
 
 Use o dataset de 2 horas que você já possui:
 
 ```bash
-python3 script/03_treinamento/treinar_comparativo_modelos.py \
+python3 script/03_treinamento/gerar_metricas_modelos.py \
     --dataset datasets/2_horas/dataset_final_tcc.csv \
-    --graficos datasets/resultados_comparativo
+    --saida documentos/resultados_comparativo/relatorio_modelos_ids.csv \
+    --duracao-ids 8
 ```
 
-> ℹ️  Este script **não escolhe automaticamente o melhor modelo** e **não salva nenhum arquivo .joblib**.  
-> Ele apenas treina todos os modelos, exibe as métricas no terminal, salva o relatório em CSV e gera os gráficos para você analisar e escolher manualmente.
+> ℹ️  Este script treina cada modelo, simula ele rodando como IDS por 8 segundos (inferências contínuas em loop), mede CPU e memória reais do sistema durante essa operação, e salva tudo em CSV.
+>
+> Se algum valor de CPU aparecer como 0.0%, aumente o tempo com `--duracao-ids 15` ou `20`.
 
-#### 5c. O que o script faz automaticamente
+### 2c. Executar o Script 2 — Gerar gráficos a partir do CSV
 
-| Ação | Descrição |
-|------|-----------|
-| Treina 6 modelos | Decision Tree, Random Forest, Regressão Logística, SVM, Naive Bayes, KNN (+ XGBoost se instalado) |
-| Divide dados | 80% treino, 20% teste (estratificado) |
-| Calcula métricas | Acurácia, Precisão, Recall, F1-Score, FPR, tempo de treino e inferência |
-| Gera relatório CSV | `datasets/resultados_comparativo/relatorio_comparativo.csv` |
-| Gera gráfico comparativo | `comparativo_todos_modelos.png` — todos os modelos lado a lado |
-| Gera gráfico individual | `metricas_<modelo>.png` — um gráfico separado para cada modelo |
-
-#### 5d. Interpretando a saída no terminal
-
-Ao final, você verá uma tabela semelhante a esta:
-
-```
-================================================================================
- [TABELA COMPARATIVA FINAL]
-================================================================================
-                 Modelo  Acurácia  Precisão    Recall  F1-Score  FPR (%)  Inferência (ms/fluxo)
-0     Random Forest    0.9823     0.9750     0.9900     0.9824   1.25          0.0450
-1  Decision Tree       0.9645     0.9500     0.9800     0.9648   2.10          0.0120
-2   Regressão Logística 0.9412     0.9200     0.9600     0.9398   3.45          0.0310
-...
+```bash
+python3 script/03_treinamento/gerar_graficos_metricas.py \
+    --csv documentos/resultados_comparativo/relatorio_modelos_ids.csv \
+    --saida documentos/resultados_comparativo
 ```
 
-**Como escolher o melhor modelo:**
-- **F1-Score**: priorize o mais alto (equilíbrio entre precisão e recall).
-- **Recall da classe 1 (ataque)**: quanto maior, menos ataques passam batido.
-- **FPR (%)**: quanto menor, menos falsos alarmes no Zabbix.
-- **Inferência (ms/fluxo)**: para tempo real na borda, quanto menor melhor.
+### 2d. O que você vai ver na tela (Script 1)
 
-Após analisar a tabela e os gráficos, você escolhe manualmente qual modelo usar.
+O script exibe uma tabela com os resultados de cada modelo:
+
+| Modelo | Acurácia | Precisão | Recall | F1-Score | CPU IDS (%) | Memória IDS (MB) | Inferência (ms/fluxo) |
+|--------|----------|----------|--------|----------|-------------|------------------|----------------------|
+| Decision Tree | XX% | XX% | XX% | XX% | XX% | XX MB | X.XXXX ms |
+| Random Forest | XX% | XX% | XX% | XX% | XX MB | X.XXXX ms |
+| ... | ... | ... | ... | ... | ... | ... | ... |
+
+O CSV fica salvo em `documentos/resultados_comparativo/relatorio_modelos_ids.csv`.
+
+### 2e. Onde ficam os arquivos gerados (após o Script 2)
+
+Tudo fica salvo em `documentos/resultados_comparativo/`:
+
+| Arquivo | O que contém |
+|---------|-------------|
+| `comparativo_todos_modelos.png` | Gráfico final comparando todos os modelos lado a lado |
+| `matriz_confusao_todos.png` | Matriz de confusão (TP/TN/FP/FN) de cada modelo |
+| `metricas_decision_tree.png` | Gráfico individual do Decision Tree com todas as métricas |
+| `metricas_random_forest.png` | Mesmo para Random Forest |
+| `metricas_*.png` | Um gráfico individual para cada modelo |
+| `relatorio_modelos_ids.csv` | Tabela completa com todos os números |
 
 ---
 
-### Passo 6: Usar o modelo escolhido no IDS em tempo real
+## Passo 3: Escolher o melhor modelo (para explicar na banca)
 
-Após analisar a tabela e os gráficos, escolha qual modelo deseja usar.
-Salve esse modelo com o nome esperado pelo `ids_detector.py` (exemplo: se escolheu Random Forest, treine apenas ele ou renomeie o arquivo):
+Use esta tabela de critérios:
+
+| Critério | O que procurar | Por que importa |
+|----------|---------------|-----------------|
+| **F1-Score** | Quanto mais alto, melhor | Equilíbrio entre detectar ataques e não gerar alarmes falsos |
+| **Recall** | Quanto mais alto, melhor | Menos ataques passam batido |
+| **CPU IDS (%)** | Quanto menor, melhor (limite: 15%) | O IDS não pode sobrecarregar o roteador |
+| **Memória IDS (MB)** | Quanto menor, melhor (limite: 100 MB) | A VM monitor tem apenas 1 GB de RAM |
+| **Inferência (ms/fluxo)** | Quanto menor, melhor (limite: 50ms) | Precisa classificar fluxos em tempo real |
+
+**Exemplo de argumento para a banca:**
+
+> *"Escolhemos o Decision Tree porque apresentou F1-Score de XX% com consumo de apenas X% de CPU e XX MB de memória, atendendo a todos os critérios de viabilidade do TCC."*
+
+---
+
+## Passo 4: Usar o modelo escolhido no IDS em tempo real
+
+Após escolher o modelo, salve-o com o nome esperado pelo script do IDS:
 
 ```bash
-# Exemplo: usando o modelo Decision Tree já existente no projeto
+# Exemplo se escolheu Decision Tree
 sudo python3 script/04_monitoramento/ids_detector.py \
     --interface eth2 \
     --model script/03_treinamento/ids_decision_tree.joblib
 ```
 
-Ou, se quiser salvar um modelo específico com um nome fixo, treine esse modelo individualmente (usando o `train_model.py` original) e então aponte o IDS para ele.
-
-Quando houver ataque de Brute Force SSH na rede:
-1. O sensor detecta o fluxo anômalo em tempo real.
-2. Registra alerta no terminal e em `/var/log/tcc_ids_alerts.log`.
-3. Dispara notificação via `zabbix_sender` para o Zabbix Server.
-4. Aplica throttling (máximo 1 alerta a cada 5s por IP atacante).
-
-Para testar, rode o gerador malicioso na `cliente_externo` enquanto o IDS está ativo.
+O IDS vai:
+1. Capturar tráfego espelhado na interface eth2
+2. Classificar cada fluxo SSH com o modelo escolhido
+3. Se detectar Brute Force, enviar alerta para o Zabbix
+4. Aplicar throttling (máximo 1 alerta a cada 5s por IP atacante)
 
 ---
 
-### Passo 7: Comparativo acadêmico 1h vs 2h vs 5h
+## Passo 0 (se ainda não tiver o dataset)
 
-Se você gerou datasets para as três janelas temporais, gere a tabela comparativa para a monografia:
-
-```bash
-python3 script/03_treinamento/evaluate_models.py \
-    --ds1h datasets/dataset_1h.csv \
-    --ds2h datasets/dataset_2h.csv \
-    --ds5h datasets/dataset_5h.csv
-```
-
-Essa tabela pode ser copiada diretamente para o capítulo de Resultados.
-
----
-
-## ⚡ Atalho: Menu Interativo (`pipeline_completo.sh)
+Se você ainda não gerou as capturas de tráfego:
 
 ```bash
-vagrant ssh monitor
+# Terminal 1 (monitor - captura)
+bash script/01_coleta/capture_traffic.sh 2h eth2 bruteforce
+
+# Terminal 2 (cliente_externo - gera ataque)
+vagrant ssh cliente_externo
 cd /vagrant
-bash script/pipeline_completo.sh
+bash script/01_coleta/traffic_generator_malicioso.sh 2h
 ```
 
-O menu oferece:
-1. Coleta de tráfego legítimo
-2. Coleta de brute force SSH
-3. Extração de features dos PCAPs
-4. Consolidação de datasets rotulados
-5. Treinamento do modelo Decision Tree (original)
-6. Avaliação comparativa (1h vs 2h vs 5h)
-7. Iniciar IDS em tempo real
-8. Teste rápido de validação (60s)
-9. Listar datasets e arquivos
-0. Sair
+Depois extraia as features e faça o merge:
+
+```bash
+python3 script/02_processamento/extract_features.py \
+    --pcap datasets/trafego_bruteforce_*.pcap \
+    --output datasets/bruteforce_features.csv \
+    --label 1
+
+python3 script/02_processamento/merge_labeled_datasets.py \
+    --legitimo datasets/*legitimo*_features*.csv \
+    --malicioso datasets/*bruteforce*_features*.csv \
+    --saida datasets/2_horas/dataset_final_tcc.csv
+```
 
 ---
 
-## 📊 Gráficos Gerados (para a monografia)
+## 📊 Gráficos para a Monografia
 
-Após o Passo 5, verifique a pasta `datasets/resultados_comparativo/`:
+Após o Passo 2, use estas imagens na monografia e slides:
 
-| Arquivo | Uso na monografia |
-|---------|-------------------|
-| `barras_comparativo_metricas.png` | Comparativo visual de acurácia, precisão, recall, F1 entre modelos |
-| `matriz_confusao_todos.png` | Matrizes de confusão de todos os modelos em uma grade |
-| `matriz_confusao_<modelo>.png` | Matriz detalhada de cada modelo individualmente |
-| `curvas_roc.png` | Curvas ROC com AUC para modelos probabilísticos |
-| `importancia_features_<modelo>.png` | Top 10 features mais relevantes (para árvores) |
-| `relatorio_comparativo.csv` | Tabela pronta para copiar para Excel/LibreOffice e monografia |
+| Arquivo | Uso sugerido |
+|---------|-------------|
+| `comparativo_todos_modelos.png` | Capítulo de Resultados — comparativo visual de todos os modelos |
+| `matriz_confusao_todos.png` | Capítulo de Resultados — matriz de confusão de cada modelo |
+| `metricas_<modelo>.png` | Capítulo de Resultados — métricas individuais de cada modelo |
+| `relatorio_modelos_ids.csv` | Anexo — tabela completa com todos os números |
 
 ---
 
-## 🧠 Critérios de Viabilidade do TCC
+## 🎯 Critérios de Viabilidade do TCC
 
 | Critério | Valor alvo |
 |----------|------------|
@@ -309,34 +206,16 @@ Após o Passo 5, verifique a pasta `datasets/resultados_comparativo/`:
 | Falsos positivos | < 5% |
 | Tempo de inferência | < 50ms por fluxo |
 | Memória do modelo | < 100 MB |
-| CPU overhead no roteador | < 15% |
+| CPU overhead (como IDS) | < 15% |
 
 ---
 
-## 📝 Justificativa Acadêmica (Banca)
+## 📄 Arquivos do Projeto
 
-Se a banca perguntar por que não usou técnicas de balanceamento (SMOTE, undersampling, `class_weight`):
-
-> *"O dataset apresentou distribuição de 57,76% ataque e 42,24% benigno, caracterizando desbalanceamento leve (menor que 60/40). Optou-se por treinar os modelos sem técnicas de balanceamento, visando manter a simplicidade do método, a reprodutibilidade dos resultados e evitar a introdução de dados sintéticos que não representam tráfego real da rede. As métricas foram avaliadas por classe (precisão, recall e F1 de cada uma), não apenas a acurácia global."*
-
----
-
-## 🔧 Solução de Problemas Comuns
-
-| Problema | Solução |
-|----------|---------|
-| `No module named 'matplotlib'` | Rode `pip3 install matplotlib seaborn` |
-| `Arquivo CSV não encontrado` | Verifique se está em `/vagrant/datasets/2_horas/dataset_final_tcc.csv` |
-| `Modelo não carrega na VM` | Certifique-se de que `scikit-learn`, `joblib`, `pandas` e `numpy` estão instalados na VM (já vêm no playbook Ansible) |
-| `IDS não detecta ataque` | Verifique se a interface `eth2` está em modo promíscuo e se o tcpdump está capturando na `monitor` |
-| `Zabbix não recebe alerta` | Confirme que `zabbix-server` e `apache2` estão rodando na VM monitor |
-
----
-
-## 📄 Arquivos Principais do Projeto
-
-- `proposta_TCC.txt` — Especificação técnica completa (topologia, endereçamento, regras tc, features, modelos, métricas)
-- `andamento_atualizado.txt` — Status do projeto e checklist de execução
+- `proposta_TCC.txt` — Especificação técnica completa
+- `andamento_atualizado.txt` — Status e checklist
 - `Vagrantfile` — Definição das 4 VMs
-- `ansible/playbook.yml` — Provisionamento automático das VMs
-- `regulamento/regras-TCC-CSRTC-2018.pdf` — Regulamento do curso
+- `ansible/playbook.yml` — Provisionamento das VMs
+- `script/03_treinamento/gerar_metricas_modelos.py` — Script 1: gera CSV com métricas
+- `script/03_treinamento/gerar_graficos_metricas.py` — Script 2: gera gráficos a partir do CSV
+- `script/04_monitoramento/ids_detector.py` — IDS em tempo real
