@@ -1,102 +1,122 @@
 TCC - ANDAMENTO ATUALIZADO
 
 TITULO:
-Desenvolvimento de um Sistema de Detecção de Intrusão Baseado em Machine Learning para Monitoramento e Notificação em Rede Local
+Desenvolvimento de um Sistema de Detecção de Intrusão Baseado em Machine Learning
+para Monitoramento e Notificação em Rede Local
 
-ARQUITETURA DA REDE:
-- Cliente Classico 1 (192.168.56.11) - rede externa
-- Cliente Malicioso (192.168.56.66) - rede externa
-- Roteador/IDS (192.168.56.254 / 192.168.57.254) - gateway entre redes
-- Cliente Classico 2 (192.168.57.12) - rede interna
-- Servidor (192.168.57.20) - rede interna
+OBJETIVO:
+Detectar tentativas de brute force SSH em um laboratório de rede usando
+características extraídas do tráfego, comparar classificadores e avaliar a
+possibilidade de notificação por meio do Zabbix.
 
-NOTA: IPs do roteador usando .254 para evitar conflito com o host VirtualBox
-que sempre usa .1 nas redes host-only.
+ESTADO DA ESCOLHA DO MODELO:
+Regressão Logística e Decision Tree são, neste momento, as duas candidatas
+principais. Cada uma será treinada e avaliada como um classificador independente.
+Não serão combinadas em ensemble nem executadas simultaneamente como um único
+detector nesta etapa. A escolha final ficará para depois da validação dos
+resultados e da integração com o IDS.
 
-REDES:
-- Rede externa: 192.168.56.0/24
-- Rede interna: 192.168.57.0/24
+ARQUITETURA IMPLEMENTADA:
+- Vagrant + VirtualBox, box Ubuntu 22.04 e provisionamento com Ansible local.
+- cliente_externo: 192.168.56.11.
+- roteador: 192.168.56.254 (rede externa), 192.168.57.254 (rede interna) e
+  192.168.58.254 (rede de espelhamento).
+- servidor: 192.168.57.20, com Nginx e SSH.
+- monitor: 192.168.57.12 (gerência) e 192.168.58.12 (captura espelhada), com
+  ferramentas Python e serviços Zabbix.
+- O Vagrantfile aloca 1 GB para cliente_externo, 6 GB para roteador, 1 GB para
+  servidor e 1 GB para monitor. A alocação total configurada é 9 GB.
+- O roteador encaminha tráfego entre as redes externa e interna e usa `tc
+  flower/mirred` para espelhar tráfego para a interface de monitoramento.
 
-TECNOLOGIA:
-- Vagrant + VirtualBox
-- Ansible (via ansible_local - roda dentro das VMs)
-- Ubuntu Server 22.04
-- Python + Machine Learning (Decision Tree)
+TESTES DE INFRAESTRUTURA REGISTRADOS:
+- As quatro VMs iniciaram e foram provisionadas.
+- O roteamento entre cliente_externo e servidor foi testado.
+- SSH e HTTP do servidor responderam.
+- O encaminhamento IPv4 e os filtros de espelhamento do roteador foram
+  verificados.
+- Foi observada captura de pacotes espelhados no monitor.
+- MariaDB, Zabbix Server, Zabbix Agent e Apache estavam ativos no teste.
+- A existência e o funcionamento do host/item/trigger de alerta no frontend do
+  Zabbix ainda precisam ser validados separadamente.
 
-ESTADO ATUAL - FASE 1 CONCLUIDA:
-=================================
+PIPELINE IMPLEMENTADO:
+1. Gerar tráfego de laboratório e capturar PCAP com tcpdump.
+2. Extrair features com Scapy/PcapReader.
+3. Mesclar arquivos CSV rotulados.
+4. Treinar e comparar classificadores.
+5. Executar o IDS em tempo real no monitor e testar o envio de alertas.
 
-O ambiente virtual foi criado e provisionado com sucesso no Windows.
-O laboratorio foi reduzido para 4 VMs: cliente_externo, roteador, servidor e monitor.
+IMPLEMENTAÇÕES SEPARADAS DO IDS:
+- `script/decision_tree/`: treinamento, detector, runtime, testes e
+  documentação da Decision Tree.
+- `script/regressao_logistica/`: treinamento, detector, runtime, testes e
+  documentação da Regressão Logística.
+- O runtime e os testes estão duplicados dentro de cada pasta para deixar as
+  implementações autocontidas. Alterações na captura ou nas features devem ser
+  replicadas e testadas nas duas pastas.
+- Cada modelo tem um artefato `.joblib` próprio e é executado separadamente.
+  Nenhum dos dois IDS combina as previsões dos classificadores.
+- Os READMEs dentro das pastas de algoritmo são os locais para registrar
+  parâmetros, testes e resultados específicos.
 
-VMs provisionadas:
-- cliente_externo: ferramentas de rede + rota + hydra para brute force SSH
-- roteador: ferramentas de rede + IP forwarding habilitado
-- monitor: monitoramento pela interface espelhada + Zabbix
-- servidor: ferramentas de rede + rota + nginx + SSH
+O extrator offline gera 14 features numéricas e uma coluna `label`. As classes
+são 0 (benigno) e 1 (brute force SSH). O CSV consolidado disponível nesta cópia
+tem 230.189 linhas: 97.226 benignas e 132.963 de brute force. As benignas
+combinam registros de datasets de 1 h e 2 h; o conjunto malicioso corresponde
+ao dataset de 2 h. A comparação experimental de coletas de 1 h, 2 h e 5 h foi
+descartada porque o volume de fluxos maliciosos ficou desbalanceado em relação
+ao volume benigno. As opções de duração continuam nos scripts, mas não fazem
+parte do plano experimental atual.
 
-ARQUITETURA DO PROVISIONAMENTO:
-- Provisionador: ansible_local (Ansible instalado e executado dentro de cada VM)
-- Cada VM roda o playbook localmente em si mesma
-- Condicoes 'when' no playbook filtram tarefas por hostname da VM
-- Compativel com Windows e Linux (nao depende de Ansible no host)
+RESULTADOS PRELIMINARES:
+O arquivo `resultados_comparativo/relatorio_modelos_ids.csv` registra uma
+comparação de seis modelos, incluindo os dois candidatos. Para a Decision Tree,
+o relatório apresenta acurácia 0,8949, precisão 0,9997, recall 0,8183 e F1
+0,8999. Para a Regressão Logística, apresenta acurácia 0,8944, precisão
+0,9995, recall 0,8176 e F1 0,8995.
 
-TESTES REALIZADOS - FASE 1 VALIDADA:
-======================================
+Esses valores são exploratórios, não uma decisão nem uma validação final. A
+análise do dataset encontrou 74.401 linhas repetidas por vetor de features e
+duas combinações de features com rótulos conflitantes. Na divisão aleatória
+80/20 usada pelo script, 14.965 das 46.038 linhas de teste repetem um vetor
+presente no treino. A avaliação pode, portanto, superestimar a generalização.
 
-Todos os testes de conectividade e servicos passaram com sucesso.
-
-Conectividade na rede externa:
-- cliente_externo -> roteador WAN (56.11 -> 56.254): OK (0% loss)
-
-Roteamento entre redes (via roteador):
-- cliente_externo -> monitor (56.11 -> 57.12): OK (ttl=63, roteando)
-- cliente_externo -> servidor (56.11 -> 57.20): OK (ttl=63, roteando)
-
-Servicos:
-- nginx no servidor: respondendo HTTP corretamente
-- SSH no servidor: funcionando
-- IP forwarding no roteador: habilitado (valor 1)
-
-Ferramenta instalada no cliente_externo:
-- hydra 9.2
+LIMITAÇÕES TÉCNICAS A RESOLVER/VALIDAR:
+- Criar uma divisão de treino/teste que impeça vazamento entre fluxos repetidos,
+  preferencialmente separando por captura ou sessão, e documentar o tratamento
+  de rótulos conflitantes.
+- Repetir a comparação de Decision Tree e Regressão Logística com dados de
+  validação independentes e versões de dependências registradas.
+- Medir recursos com uma metodologia que diferencie consumo do processo e do
+  sistema; o script de métricas atual mede CPU do sistema e simula inferências
+  em lotes, não captura IDS ponta a ponta.
+- Validar com PCAPs que o agrupamento e as features dos runtimes
+  correspondem ao extrator offline, inclusive durante encerramento e timeout.
+- Treinar e validar cada implementação separadamente. Os novos treinadores
+  salvam artefatos próprios; o artefato de Regressão Logística inclui o
+  `StandardScaler`. O `train_model.py` legado continua exportando apenas uma
+  Decision Tree.
+- Criar/verificar no Zabbix o host, o item trapper `ids.ssh_bruteforce` e a
+  trigger; confirmar que alertas recebidos aparecem no frontend.
+- Revisar o pipeline de extração: há uma combinação de `set -e` e incremento
+  aritmético que pode interromper a função ao processar o primeiro PCAP.
+- A opção de comparação temporal do menu é legada e espera arquivos
+  `dataset_1h.csv`, `dataset_2h.csv` e `dataset_5h.csv`; não faz parte do método
+  atual, pois a comparação de durações foi descartada devido ao desbalanceamento.
+- Revisar a documentação e manter datasets/resultados identificados por
+  experimento e origem.
 
 PROXIMAS ETAPAS:
-================
-
-FASE 2: Geracao de trafego e coleta de dados
-- Gerar trafego legitimo (HTTP, DNS, ICMP)
-- Gerar ataque: Brute Force SSH
-- Capturar pacotes com tcpdump -> .pcap
-- Converter para fluxos de rede
-
-FASE 3: Extracao de caracteristicas (features)
-- Numero de pacotes por fluxo
-- Duracao do fluxo
-- Tempo medio entre pacotes
-- Tamanho medio dos pacotes
-- Flags TCP (SYN, ACK, RST, FIN)
-- Numero de portas visitadas
-- Taxa de conexoes com sucesso/falha
-- Volume de bytes por segundo
-
-FASE 4: Criacao do dataset proprio e treinamento
-- Dataset proprio gerado no laboratorio (~2500 amostras)
-- Labels: 0=Benigno, 1=BRUTE_FORCE
-- Treinamento com Decision Tree (scikit-learn)
-- Avaliacao: acuracia, precisao, recall, F1-score
-
-FASE 5: Monitoramento, notificacao e avaliacao
-- IDS em tempo real no roteador
-- Alertas para o administrador
-- Sem foco em bloqueio automatico
-- Metricas: latencia < 10ms, overhead CPU < 15%
-
-CRITERIOS DE VIABILIDADE:
-- Acuracia minima: 85%
-- Precisao media minima: 90%
-- Recall minimo por classe: 80%
-- Falsos positivos: < 5%
-- Tempo de inferencia: < 50ms
-- Memoria do modelo: < 100MB
-- CPU overhead no roteador: < 15%
+1. Preservar e identificar claramente a origem dos datasets existentes.
+2. Preparar validação sem duplicação entre treino e teste e sem mistura
+   inadvertida de capturas.
+3. Treinar e testar os IDS em `script/decision_tree/` e
+   `script/regressao_logistica/` separadamente, usando o mesmo protocolo.
+4. Registrar métricas, parâmetros e ambiente nos READMEs de cada pasta.
+5. Escolher um modelo com base em detecção, falsos positivos, recall,
+   interpretabilidade e recursos medidos de forma reproduzível.
+6. Validar o IDS escolhido em tráfego controlado e confirmar recepção dos
+   alertas no Zabbix.
+7. Atualizar os capítulos de resultados e conclusão somente com resultados
+   validados.

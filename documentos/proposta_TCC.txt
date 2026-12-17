@@ -10,6 +10,12 @@ Este documento reúne todos os parâmetros técnicos, endereçamentos, tabelas d
 regras de espelhamento, modelos de Machine Learning testados, especificações de
 captura e arquitetura de integração com o Zabbix para execução prática do projeto.
 
+ESTADO DA ESCOLHA DO MODELO:
+Regressão Logística e Decision Tree são as candidatas principais para avaliação.
+Serão treinadas, comparadas e executadas individualmente, sem combiná-las em um
+ensemble nesta etapa. A escolha final permanece em aberto e será feita depois de
+uma validação independente e da avaliação da integração com o IDS.
+
 ================================================================================
 1. TOPOLOGIA, ENDEREÇAMENTO E ROTEAMENTO
 ================================================================================
@@ -82,10 +88,10 @@ e envia cópia em tempo real para a interface de monitoramento (eth3):
 
 Dimensionamento de Recursos no Vagrantfile:
 * cliente_externo : 1 vCPU, 1024 MB RAM
-* roteador        : 1 vCPU, 2048 MB RAM
+* roteador        : 1 vCPU, 6144 MB RAM
 * servidor        : 1 vCPU, 1024 MB RAM
 * monitor         : 1 vCPU, 1024 MB RAM
-Total de RAM alocada no Host: 5.120 MB (~5.1 GB)
+Total de RAM configurada: 9.216 MB (~9 GB)
 
 Serviços e Aplicações Instaladas:
 * cliente_externo : curl, wget, hydra 9.2, openssh-client, iputils-ping
@@ -94,6 +100,11 @@ Serviços e Aplicações Instaladas:
 * monitor         : tcpdump, python3, pip, scapy, pandas, scikit-learn, joblib,
                     mariadb-server, zabbix-server-mysql, zabbix-frontend-php,
                     apache2, zabbix-agent, zabbix-sender
+
+Observação: psutil, matplotlib, seaborn e XGBoost são dependências opcionais
+dos scripts de comparação/gráficos e não são todas instaladas pelo playbook.
+Quando XGBoost for utilizado, registrar suas versões e confirmar compatibilidade
+com Python, pandas e scikit-learn.
 
 ================================================================================
 3. GERAÇÃO DE TRÁFEGO E ATAQUE (ESPECIFICAÇÃO TÉCNICA)
@@ -105,7 +116,8 @@ Execução na VM: cliente_externo (192.168.56.11)
 Padrão de geração:
 - HTTP: 8 conexões curl concorrentes em loop para http://192.168.57.20/ (Nginx)
 - ICMP: ping com 3 pacotes para teste de alcance em 192.168.57.20
-- SSH: Conexão interativa via chave com timeout de 3s e comando remoto:
+- SSH: tentativa não interativa em modo BatchMode com timeout; o gerador não
+  verifica que uma chave válida existe nem que a autenticação foi bem-sucedida:
   ssh -o StrictHostKeyChecking=no -o ConnectTimeout=3 -o BatchMode=yes vagrant@192.168.57.20 "uptime"
 - Jitter Humano: Pausa aleatória sleep $((1 + RANDOM % 3)) entre ciclos.
 
@@ -122,24 +134,29 @@ Padrão de geração:
 - Frequência: Rajadas contínuas com intervalo fixo de 2 segundos (comportamento de bot).
 
 ================================================================================
-4. PLANEJAMENTO DAS SIMULAÇÕES (1h, 2h e 5h)
+4. ESTADO DOS DADOS E PLANO EXPERIMENTAL
 ================================================================================
-Para avaliar o impacto da escala temporal e amostragem na acurácia do modelo:
+Foi descartada a comparação experimental entre coletas de 1h, 2h e 5h. Nas
+coletas realizadas, o volume de fluxos maliciosos ficou desbalanceado em relação
+ao volume benigno, o que dificultava uma comparação justa entre as classes. Os
+scripts ainda aceitam durações diferentes por conveniência operacional, mas
+essas durações não representam cenários de comparação planejados para o TCC.
+Para cada nova coleta, registrar PCAP de origem, início/fim, gerador usado,
+duração, interface, quantidade de pacotes, quantidade de fluxos e versão do
+extrator.
 
-1. SIMULAÇÃO 1 HORA (3.600 segundos):
-   - 1h de tráfego legítimo + 1h de brute force
-   - Estimativa: ~5.000 a 8.000 pacotes | ~300 a 600 fluxos
-   - Objetivo: Validação rápida e verificação de convergência inicial.
+O dataset consolidado documentado nesta cópia contém 230.189 registros:
+97.226 benignos e 132.963 de brute force. Os registros benignos correspondem
+à combinação dos arquivos de 1h e 2h; os registros maliciosos são do arquivo de
+2h. O experimento não busca comparar períodos de 1h, 2h e 5h; essa abordagem
+foi abandonada devido ao desbalanceamento do volume de fluxos entre as classes.
 
-2. SIMULAÇÃO 2 HORAS (7.200 segundos):
-   - 2h de tráfego legítimo + 2h de brute force
-   - Estimativa: ~12.000 a 20.000 pacotes | ~800 a 1.500 fluxos
-   - Objetivo: Equilíbrio ideal entre tempo de coleta e estabilidade do classificador.
-
-3. SIMULAÇÃO 5 HORAS (18.000 segundos):
-   - 5h de tráfego legítimo + 5h de brute force
-   - Estimativa: ~35.000 a 60.000 pacotes | ~2.500 a 5.000 fluxos
-   - Objetivo: Provar resistência a falsos positivos e robustez em longa exposição.
+Foi observada repetição de vetores de features no dataset consolidado, além de
+dois vetores idênticos associados a rótulos diferentes. Com a divisão
+estratificada aleatória 80/20 usada pelo comparador, 14.965 das 46.038 linhas
+de teste têm vetor idêntico no treino. A validação precisa ser refeita com
+separação por captura/sessão e tratamento explícito de duplicatas e rótulos
+conflitantes antes de sustentar conclusões de generalização.
 
 ================================================================================
 5. ESPECIFICAÇÃO DO EXTRATOR DE FEATURES (STREAMING + TIMEOUT)
@@ -151,9 +168,16 @@ Chave de Fluxo Bidirecional:
 Tuple: (min(src_ip:sport, dst_ip:dport), max(src_ip:sport, dst_ip:dport), proto)
 
 Critério de Encerramento do Fluxo (Flush para CSV):
-1. Idle Timeout: Inatividade > 30 segundos entre pacotes consecutivos do mesmo par.
-2. Flag RST: Conexão abortada (comum após erro de autenticação SSH).
-3. Flag FIN: Troca de FIN de encerramento normal em ambos os sentidos.
+1. Idle Timeout: Inatividade > 30 segundos quando chega um novo pacote do
+   mesmo fluxo; a implementação não varre periodicamente todos os fluxos inativos.
+2. Flag RST: marca o fluxo como encerrado; o flush ocorre quando o próximo
+   pacote desse fluxo é processado ou ao final do PCAP.
+3. Flag FIN: o fluxo é marcado encerrado após dois FINs; o flush ocorre na
+   próxima ocorrência do fluxo ou ao final do PCAP.
+
+O `PcapReader` lê os pacotes sequencialmente, mas os tamanhos e intervalos dos
+pacotes são mantidos em listas por fluxo ativo. Portanto, o uso de memória não
+é estritamente constante para fluxos longos.
 
 Dicionário Completo das 14 Features + Label:
 --------------------------------------------------------------------------------
@@ -170,80 +194,151 @@ Dicionário Completo das 14 Features + Label:
 11. ack_count              : Total de pacotes com flag TCP ACK (0x10).
 12. rst_count              : Total de pacotes com flag TCP RST (0x04).
 13. fin_count              : Total de pacotes com flag TCP FIN (0x01).
-14. connection_success_rate: 1.0 - (rst_count / (syn_count + rst_count)) se syn>0
-                             e sem RST; 0.0 se abortada por RST.
+14. connection_success_rate: se syn_count > 0 e rst_count > 0, max(0, 1 -
+                             rst_count/(syn_count+rst_count)); sem RST, 1.0
+                             se ack_count >= syn_count, caso contrário 0.5.
+                             Sem SYN: 0.0 se houver RST, caso contrário 1.0.
 15. label                  : 0 (Benigno) ou 1 (Brute Force SSH).
 
 ================================================================================
-6. MODELOS DE MACHINE LEARNING TESTADOS E COMPARADOS
+6. MODELOS CANDIDATOS E PROTOCOLO DE COMPARAÇÃO
 ================================================================================
-Para o trabalho, serão testados e comparados 4 algoritmos clássicos de classificação
-supervisionada, justificando tecnicamente a escolha final da Árvore de Decisão:
+As duas candidatas principais são Decision Tree e Regressão Logística. Cada
+classificador será ajustado, medido e executado individualmente; não serão
+combinados em ensemble nem aplicados simultaneamente como um único IDS nesta
+etapa. A decisão final permanece em aberto.
 
-1. DECISION TREE (ÁRVORE DE DECISÃO - CART / GINI) - [MODELO PRINCIPAL]
-   - Hiperparâmetros: criterion='gini', max_depth=6, min_samples_split=5, min_samples_leaf=3
-   - Vantagens:
-     * Altíssima velocidade de inferência (< 2ms por fluxo).
-     * Ocupa menos de 500 KB de memória quando serializado (.joblib).
-     * Regras transparentes (if-else explicável para auditoria de segurança).
-     * Não requer normalização prévia dos dados (StandardScaler/MinMax).
+FUNCIONAMENTO DOS DOIS ALGORITMOS:
 
-2. RANDOM FOREST (FLORESTA ALEATÓRIA) - [MODELO ENSEMBLE COMPARATIVO]
-   - Hiperparâmetros: n_estimators=50, max_depth=6
-   - Vantagens: Reduz variância e minimiza risco de overfitting.
-   - Desvantagem: Maior consumo de CPU e tempo de inferência maior (5x a 10x mais lento).
+DECISION TREE (ÁRVORE DE DECISÃO):
+A árvore aprende uma sequência de decisões a partir dos exemplos rotulados.
+Cada nó interno testa uma característica do fluxo (por exemplo, uma condição
+sobre a quantidade de pacotes) e direciona o registro para um ramo. O processo
+continua até chegar a uma folha, que fornece a classe prevista: benigno (0) ou
+brute force (1). No treinamento, o algoritmo escolhe divisões que separam as
+classes; nesta implementação, o critério Gini mede a impureza dos grupos e a
+árvore busca reduzi-la. Durante a classificação, cada fluxo percorre os testes
+da raiz até uma folha.
 
-3. GAUSSIAN NAIVE BAYES (GAUSSIANNB) - [MODELO PROBABILÍSTICO DE BASE]
-   - Vantagens: Treinamento quase instantâneo, cálculo puramente estatístico.
-   - Desvantagem: Assume independência condicional entre as features (o que não é
-     verdade no TCP, onde flags, bytes e pacotes são fortemente correlacionados).
+Neste projeto, `max_depth=6` limita o número de níveis da árvore, enquanto
+`min_samples_split=5` e `min_samples_leaf=3` restringem divisões com poucas
+amostras. Esses limites ajudam a controlar a complexidade, mas não garantem
+ausência de sobreajuste. A estrutura de regras facilita explicar por que um
+fluxo recebeu determinada previsão; por outro lado, uma árvore pode aprender
+detalhes específicos do conjunto de treino e ter desempenho inferior em dados
+novos.
 
-4. K-NEAREST NEIGHBORS (KNN) ou REGRESSÃO LOGÍSTICA - [BENCHMARK DE DISTÂNCIA/LINEAR]
-   - Vantagens: Modelo de referência linear / geométrico.
-   - Desvantagem: KNN armazena todo o dataset de treino na memória para inferência,
-     tornando a predição lenta para operação em tempo real na borda da rede.
+REGRESSÃO LOGÍSTICA:
+Apesar do nome, é um algoritmo de classificação. Ele calcula uma combinação
+ponderada das características do fluxo e transforma o resultado pela função
+sigmoide, obtendo uma probabilidade estimada para a classe positiva (brute
+force, rótulo 1). Na classificação binária, a previsão é feita a partir dessa
+probabilidade: acima do limiar padrão, o fluxo é classificado como brute force;
+caso contrário, como benigno. O treinamento ajusta os pesos para reduzir a
+perda de classificação e, na configuração padrão do scikit-learn usada aqui,
+aplica regularização para limitar pesos excessivamente grandes.
 
-MÉTRICAS COLETADAS EM TODOS OS MODELOS:
-* Acurácia Global (Accuracy)
-* Precisão (Precision) por classe
-* Revocação (Recall) por classe
-* F1-Score (média harmônica entre precisão e recall)
-* Matriz de Confusão (Verdadeiros Positivos, Falsos Positivos, etc.)
-* Tempo Médio de Inferência por Fluxo (em milissegundos)
-* Tamanho do Modelo em Disco/Memória
+O pipeline do projeto aplica `StandardScaler` antes do classificador. O
+escalonador ajusta a escala das características usando os dados de treino e
+deve ser mantido junto com o modelo para processar novos fluxos da mesma forma.
+A Regressão Logística oferece uma fronteira de decisão linear nas características
+transformadas e pesos que podem ser analisados; pode, porém, não representar
+bem relações complexas que não sejam aproximadamente lineares.
+
+Os dois algoritmos são alternativas independentes para a mesma tarefa binária.
+Cada um é treinado e avaliado separadamente com o mesmo protocolo experimental;
+nenhuma previsão de um modelo é combinada com a do outro. A escolha dependerá
+dos resultados de validação, dos falsos positivos e negativos, da interpretabilidade
+e dos recursos medidos.
+
+1. DECISION TREE (CART / GINI)
+   - Configuração no comparador: criterion='gini', max_depth=6,
+     min_samples_split=5, min_samples_leaf=3, random_state=42.
+   - Vantagem esperada: regras interpretáveis e sem necessidade de
+     normalização.
+   - Treinador e IDS independentes em `script/decision_tree/`.
+
+2. REGRESSÃO LOGÍSTICA
+   - Configuração no comparador: StandardScaler seguido de LogisticRegression
+     (max_iter=1000, random_state=42).
+   - A escala das features é ajustada pelo pipeline de treinamento; a mesma
+     transformação precisa ser preservada no artefato usado em produção.
+   - Treinador e IDS independentes em `script/regressao_logistica/`; o
+     artefato contém o pipeline de escalonamento e classificação.
+
+O script legado `script/03_treinamento/train_model.py` ainda exporta somente
+Decision Tree. As duas pastas de algoritmo fornecem os novos comandos
+independentes de treinamento e detecção.
+
+Os scripts também incluem Random Forest, Gaussian Naive Bayes, KNN e, quando
+instalado, XGBoost como referências experimentais. Esses comparadores não
+significam que foram escolhidos para implantação.
+
+O relatório atual `documentos/resultados_comparativo/relatorio_modelos_ids.csv`
+é uma comparação preliminar de seis modelos, não uma decisão final. Nele:
+
+Modelo                 Acurácia  Precisão  Recall   F1
+Decision Tree           0,8949    0,9997    0,8183  0,8999
+Regressão Logística     0,8944    0,9995    0,8176  0,8995
+
+Esses resultados usam divisão estratificada aleatória e dataset com duplicatas
+entre treino e teste. Devem ser recalculados com validação independente por
+captura/sessão antes de orientar a escolha.
+
+Métricas de classificação e recursos:
+* Acurácia, precisão, recall e F1-score.
+* Matriz de confusão (TP, TN, FP e FN).
+* Tempo de inferência e uso de memória.
+* CPU medida pelo script atual é do sistema inteiro; memória é RSS do processo.
+* A simulação de IDS realiza predições em lotes, não mede o caminho completo de
+  captura, agrupamento e decisão de um detector de rede em produção.
+
+Os scripts possuem configurações e protocolos de divisão distintos. Resultados
+gerados por `train_model.py`, `evaluate_models.py`,
+`gerar_metricas_modelos.py` e `treinar_comparativo_modelos.py` não devem ser
+comparados diretamente sem uniformizar dataset, seed, divisão e parâmetros.
 
 ================================================================================
-7. ARQUITETURA DO SENSOR IDS E INTEGRAÇÃO COM O ZABBIX
+7. IDS SEPARADOS POR ALGORITMO E INTEGRAÇÃO COM O ZABBIX
 ================================================================================
-Script: script/04_monitoramento/ids_detector.py
-Execução: VM monitor (escutando na interface eth2)
+Os IDS têm pontos de entrada e artefatos separados:
+- `script/decision_tree/`: treinador, detector, runtime, testes e documentação
+  da Decision Tree.
+- `script/regressao_logistica/`: treinador, detector, runtime, testes e
+  documentação da Regressão Logística.
 
-Fluxo Operacional:
-1. O script carrega o modelo serializado: script/03_treinamento/ids_decision_tree.joblib
-2. Inicia captura contínua de pacotes via scapy.all.sniff(iface="eth2", store=False)
-3. Filtra pacotes TCP direcionados à porta 22 (SSH).
-4. Agrupa os pacotes em micro-fluxos com janela de decisão (ao receber RST/FIN ou ao
-   atingir 15 pacotes acumulados).
-5. Calcula o vetor com as 14 características numéricas.
-6. Executa: pred = model.predict(vetor_features).
-7. Se pred == 1 (Brute Force detectado):
-   * Registra log: /var/log/tcc_ids_alerts.log
-   * Aplica Throttling: máximo de 1 notificação a cada 5s por IP atacante.
-   * Dispara alerta ao Zabbix Server via zabbix_sender:
-     zabbix_sender -z 127.0.0.1 -s "monitor" -k "ids.ssh_bruteforce" \
-       -o "ALERTA IDS: Tentativa de Brute Force SSH detectada de 192.168.56.11 -> 192.168.57.20:22"
+Cada modelo é treinado e iniciado separadamente. Para executar na VM monitor,
+use a raiz do projeto (`/vagrant`) e escolha somente um dos comandos:
 
-Configuração do Item e Trigger no Zabbix:
-- Host no Zabbix : monitor
-- Item no Zabbix :
-  * Nome         : Alertas do Sensor IDS
-  * Tipo         : Zabbix trapper
-  * Chave        : ids.ssh_bruteforce
-  * Tipo de info : Texto (Text)
-- Trigger no Zabbix:
-  * Nome         : Ataque Brute Force SSH em Andamento
-  * Expressão    : find(/monitor/ids.ssh_bruteforce,"like","ALERTA")=1
-  * Severidade   : Alta (High) ou Desastre (Disaster)
+  python3 -m script.decision_tree.treinar_modelo --dataset datasets/dataset_final_tcc.csv
+  sudo python3 -m script.decision_tree.detectar_ids --interface eth2
+
+ou:
+
+  python3 -m script.regressao_logistica.treinar_modelo --dataset datasets/dataset_final_tcc.csv
+  sudo python3 -m script.regressao_logistica.detectar_ids --interface eth2
+
+Os artefatos são salvos em suas respectivas pastas. O arquivo da Regressão
+Logística inclui `StandardScaler` e o classificador. O runtime considera
+pacotes IPv4/TCP relacionados à porta 22, agrega ambas as direções e classifica
+no RST, após dois FINs, depois de 30 segundos sem tráfego ou ao encerrar o
+processo. Uma predição positiva gera mensagem no terminal e tentativa de envio
+ao Zabbix, com limite de um alerta por IP a cada cinco segundos.
+
+Cada pasta de algoritmo contém uma cópia independente do runtime e seus testes
+unitários em `runtime/` e `tests/`. Os testes verificam a chave bidirecional,
+cálculo de features, expiração e encerramento de fluxos. Alterações no runtime
+devem ser replicadas nas duas pastas.
+
+O playbook instala e inicia os serviços Zabbix, mas não cria automaticamente o
+host `monitor`, o item trapper `ids.ssh_bruteforce` ou a trigger. Esses objetos
+precisam ser configurados e testados na interface do Zabbix. A configuração
+documentada como referência é:
+- Host: `monitor`.
+- Item: tipo Zabbix trapper, chave `ids.ssh_bruteforce`, informação do tipo
+  texto.
+- Trigger para reconhecer alertas recebidos, a ser validada na interface
+  conforme a versão do Zabbix instalada.
 
 ================================================================================
 8. MAPEAMENTO COMPLETO DE ARQUIVOS E SCRIPTS
@@ -260,40 +355,72 @@ script/
 │   └── merge_labeled_datasets.py     # Unifica CSVs de legítimo e ataque com rotulagem 0/1
 │
 ├── 03_treinamento/
-│   ├── train_model.py                # Treina Decision Tree, métricas e exporta .joblib
-│   └── evaluate_models.py            # Avalia e compara os datasets de 1h, 2h e 5h
+│   ├── train_model.py                # Benchmark clássico e exporta artefato Decision Tree
+│   ├── gerar_metricas_modelos.py     # Métricas de classificação e simulação de IDS
+│   ├── treinar_comparativo_modelos.py# Comparação, CSV e gráficos de treino
+│   ├── gerar_graficos_metricas.py    # Gráficos a partir do CSV de métricas
+│   └── evaluate_models.py            # Comparação temporal legada, fora do método atual
 │
 ├── 04_monitoramento/
-│   └── ids_detector.py               # Sniffer real-time + predição ML + zabbix_sender
+│   └── ids_detector.py               # IDS legado; novos testes usam os entrypoints abaixo
+│
+├── decision_tree/
+│   ├── treinar_modelo.py             # Treina e serializa Decision Tree
+│   ├── detectar_ids.py               # Entry point independente
+│   ├── runtime/
+│   │   ├── fluxo.py                  # Agrupamento e cálculo de features
+│   │   ├── treinamento.py            # Validação e serialização do modelo
+│   │   └── deteccao.py               # Captura, classificação e alertas
+│   ├── tests/
+│   │   └── testar_ids.py             # Testes do IDS Decision Tree
+│   └── README.md                     # Documentação específica da árvore
+│
+├── regressao_logistica/
+│   ├── treinar_modelo.py             # Treina e serializa pipeline de regressão
+│   ├── detectar_ids.py               # Entry point independente
+│   ├── runtime/
+│   │   ├── fluxo.py                  # Agrupamento e cálculo de features
+│   │   ├── treinamento.py            # Validação e serialização do modelo
+│   │   └── deteccao.py               # Captura, classificação e alertas
+│   ├── tests/
+│   │   └── testar_ids.py             # Testes do IDS de regressão
+│   └── README.md                     # Documentação específica da regressão
 │
 ├── pipeline_completo.sh              # Menu de controle geral do laboratório
 └── README.md                         # Manual de operação passo a passo
 
 datasets/
-├── trafego_legitimo_1h_*.pcap
-├── trafego_bruteforce_1h_*.pcap
-├── legitimo_1h_features.csv
-├── bruteforce_1h_features.csv
-└── dataset_final_tcc.csv
+├── trafego_<tipo>_<duracao>_<timestamp>.pcap  # PCAPs gerados pela captura
+├── *_features.csv                            # Features extraídas por classe
+└── dataset_final_tcc.csv                     # CSV combinado e rotulado
+
+Os nomes e diretórios dos datasets existentes variam entre versões do
+repositório. Verifique a origem de cada CSV antes de usá-lo em um experimento.
 
 ================================================================================
 9. CHECKLIST TÉCNICO DE EXECUÇÃO (O QUE ESTÁ FEITO vs O QUE FALTA)
 ================================================================================
-[X] 1. Infraestrutura Vagrant (4 VMs) com RAM do roteador otimizada para 2048 MB.
-[X] 2. Playbook Ansible com rotas, IP forwarding, serviços Nginx, SSH e Zabbix Server.
-[X] 3. Regras tc flower mirred configuradas no roteador para duplicação WAN/LAN -> eth3.
-[X] 4. Script de captura paramétrico (1h, 2h, 5h).
-[X] 5. Gerador legítimo (HTTP + ICMP + SSH batch) e malicioso (Hydra com wordlist).
-[X] 6. Extrator de features por streaming (14 features numéricas + timeout de 30s).
-[X] 7. Script de merge e balanceamento de datasets.
-[X] 8. Script de treinamento da Decision Tree com métricas acadêmicas completas.
-[X] 9. Script comparativo temporal (1h vs 2h vs 5h).
-[X] 10. Sensor IDS em tempo real com disparo de notificação via zabbix_sender.
+[X] 1. Configuração Vagrant de quatro VMs e provisionamento Ansible local.
+[X] 2. Rotas, encaminhamento IPv4, serviços HTTP/SSH e configuração de espelhamento.
+[X] 3. Scripts de geração de tráfego, captura, extração, merge e treinamento.
+[X] 4. Dataset rotulado e relatório preliminar de comparação de seis modelos.
+[X] 5. Protótipos independentes de IDS para Decision Tree e Regressão Logística.
+[X] 6. Runtime comum e testes unitários de agrupamento e features.
 
 PENDÊNCIAS PARA CONCLUIR O TCC:
-[ ] A. Rodar as coletas de 1h, 2h e 5h no ambiente virtualizado.
-[ ] B. Extrair os CSVs e treinar a Decision Tree para obter os números reais das métricas.
-[ ] C. Executar o script evaluate_models.py e exportar a tabela comparativa.
-[ ] D. Validar a chegada dos alertas na interface web do Zabbix (http://192.168.57.12/zabbix).
-[ ] E. Redigir os capítulos de Resultados e Conclusão da Monografia com base nas métricas obtidas.
+[ ] A. Verificar e documentar os arquivos de dados por captura, classe e duração.
+[ ] B. Tratar os vetores duplicados e os rótulos conflitantes; criar uma
+    avaliação sem amostras compartilhadas entre treino e teste.
+[ ] C. Comparar Decision Tree e Regressão Logística separadamente com o mesmo
+    protocolo, sem combiná-las nesta etapa.
+[ ] D. Escolher o classificador somente após validação independente e análise
+    de desempenho e recursos.
+[ ] E. Testar cada IDS em tráfego controlado e confirmar integração de cada
+    artefato com suas features e o processamento de fluxos.
+[ ] F. Configurar/verificar host, item trapper e trigger no Zabbix e comprovar
+    recepção de alertas.
+[ ] G. Validar novamente o pipeline completo e registrar versões das
+    dependências, recursos e resultados.
+[ ] H. Redigir Resultados e Conclusão com base em experimentos reproduzíveis e
+    validados.
 ================================================================================
